@@ -1,0 +1,907 @@
+"""DukaanMitra AI — Local FastAPI Backend Proxy for Google Gemini.
+
+Why this server exists:
+Keeping the GEMINI_API_KEY in this Python backend (never inside React/browser code)
+prevents anyone viewing the webpage from stealing your API key.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+allowed_origins_raw = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173",
+)
+ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+
+app = FastAPI(
+    title="DukaanMitra AI Backend Proxy",
+    description="Secure local FastAPI proxy connecting DukaanMitra AI to Google Gemini.",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+def get_api_key() -> str:
+    """Read GEMINI_API_KEY fresh so users don't even have to guess why it's missing."""
+    # Re-read .env safely in case the user added it while the server was stopped or restarted.
+    load_dotenv(BASE_DIR / ".env", override=False)
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key or key == "your_gemini_api_key_here":
+        return ""
+    return key
+
+
+def get_model_name() -> str:
+    return (os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or "gemini-3.5-flash-lite")
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    """Extract JSON cleanly even if a model wraps it in markdown code fences."""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("AI response was not valid JSON.")
+
+
+async def call_gemini_json(
+    *,
+    system_instruction: str,
+    user_prompt: str,
+    response_schema: dict[str, Any] | None = None,
+    temperature: float = 0.2,
+) -> dict[str, Any]:
+    """Call Google Gemini generateContent REST API and return parsed JSON."""
+    api_key = get_api_key()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "AI_NOT_CONFIGURED",
+                "message": (
+                    "GEMINI_API_KEY is not configured on the backend server. "
+                    "Copy server/.env.example to server/.env, add your Gemini API key, "
+                    "and restart the FastAPI server."
+                ),
+            },
+        )
+
+    model = get_model_name()
+    url = f"{GEMINI_API_BASE}/{model}:generateContent"
+
+    generation_config: dict[str, Any] = {
+        "temperature": temperature,
+        "responseMimeType": "application/json",
+    }
+    if response_schema:
+        generation_config["responseSchema"] = response_schema
+
+    payload: dict[str, Any] = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": generation_config,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            response = await client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504,
+            detail={"code": "AI_TIMEOUT", "message": "Gemini API timed out. Please try again."},
+        ) from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "AI_NETWORK_ERROR",
+                "message": f"Could not reach Gemini API: {exc}",
+            },
+        ) from exc
+
+    if response.status_code >= 400:
+        try:
+            err_body = response.json()
+            err_msg = err_body.get("error", {}).get("message", response.text[:300])
+        except Exception:
+            err_msg = response.text[:300]
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "AI_UPSTREAM_ERROR",
+                "message": f"Gemini API returned HTTP {response.status_code}: {err_msg}",
+            },
+        )
+
+    data = response.json()
+    candidates = data.get("candidates", [])
+    if not candidates:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "AI_EMPTY", "message": "Gemini returned no candidates."},
+        )
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    if not text.strip():
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "AI_EMPTY", "message": "Gemini returned an empty response."},
+        )
+
+    try:
+        return extract_json_object(text)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "AI_BAD_JSON",
+                "message": f"Failed to parse AI structured output: {exc}",
+            },
+        ) from exc
+
+
+# ---------- Pydantic Request Models ----------
+
+LangCode = Literal["en", "hi", "te"]
+
+
+class ProductInput(BaseModel):
+    id: str
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    category: str = ""
+    unit: str = "piece"
+    costPrice: float = Field(ge=0)
+    sellingPrice: float = Field(ge=0)
+    stock: float = Field(ge=0)
+    lowStockThreshold: float = Field(default=5, ge=0)
+    unitsSold30d: float = Field(default=0, ge=0)
+
+
+class CustomerInput(BaseModel):
+    id: str
+    name: str
+    phone: str = ""
+    preferredLanguage: LangCode = "en"
+    balance: float = 0.0
+
+
+class ParseBillRequest(BaseModel):
+    transcript: str = Field(min_length=1, max_length=2000)
+    language: LangCode = "en"
+    products: list[ProductInput] = Field(default_factory=list)
+    customers: list[CustomerInput] = Field(default_factory=list)
+
+
+class SuggestOffersRequest(BaseModel):
+    shopName: str = "My Kirana Shop"
+    language: LangCode = "en"
+    products: list[ProductInput] = Field(default_factory=list)
+    topSellingProductNames: list[str] = Field(default_factory=list)
+    slowMovingProductNames: list[str] = Field(default_factory=list)
+    averageBillValue: float = 0.0
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class AskShopRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    language: LangCode = "en"
+    shopContext: dict[str, Any] = Field(default_factory=dict)
+    history: list[ChatTurn] = Field(default_factory=list)
+
+
+class ReminderRequest(BaseModel):
+    shopName: str = "DukaanMitra Kirana"
+    upiId: str = ""
+    customerName: str
+    balance: float = Field(gt=0)
+    overdueDays: int = 0
+    recentItems: list[str] = Field(default_factory=list)
+    language: LangCode = "en"
+    tone: Literal["polite", "friendly", "firm"] = "polite"
+
+
+# ---------- Language Helpers ----------
+
+LANGUAGE_NAMES = {
+    "en": "English (Indian retail style, simple and clear)",
+    "hi": "Hindi (written in Devanagari script, natural everyday kirana tone)",
+    "te": "Telugu (written in Telugu script, respectful everyday kirana tone)",
+}
+
+_TELUGU_SCRIPT_RE = re.compile(r"[\u0C00-\u0C7F]")
+_DEVANAGARI_SCRIPT_RE = re.compile(r"[\u0900-\u097F]")
+_LATIN_WORD_RE = re.compile(r"[a-zA-Z']+")
+
+_EXPLICIT_LANG_PATTERNS: list[tuple[LangCode, re.Pattern[str]]] = [
+    ("te", re.compile(r"\b(?:in\s+telugu|reply\s+in\s+telugu|telugu\s+lo|telugulo|telugu\s+please)\b|తెలుగులో", re.IGNORECASE)),
+    ("hi", re.compile(r"\b(?:in\s+hindi|reply\s+in\s+hindi|hindi\s+mein|hindi\s+me|hindi\s+please)\b|हिन्दी\s*में|हिंदी\s*में", re.IGNORECASE)),
+    ("en", re.compile(r"\b(?:in\s+english|reply\s+in\s+english|english\s+lo|english\s+mein|english\s+me|english\s+please)\b", re.IGNORECASE)),
+]
+
+# Unmistakable Romanized Telugu (Tenglish) & Hindi (Hinglish) markers
+_TENGLISH_STRONG = {
+    "entha", "enti", "evaru", "evari", "evariki", "evaridi", "evarki",
+    "gariki", "undi", "unnayi", "unnadu", "unnaru", "biyyam", "pappu",
+    "noone", "chakkera", "panchadara", "paalu", "neyyi", "pasupu",
+    "sarukulu", "labham", "ammakalu", "chellinchali", "cheppu", "cheppandi",
+    "ivvandi", "takkuva", "ekkuva", "mottam", "eeroju", "eroju", "vaaram",
+    "naaku", "athani", "vasthuvulu", "kavali", "ayyindi", "chupinchu",
+    "ledha", "leda", "mariyu", "kosam", "gurinchi", "eppudu", "ekkada",
+    "enduku", "enthamandi", "karam", "uppu", "garu", "andi",
+}
+_TENGLISH_SUPPORT = {"naa", "mee", "aame", "nela", "oka", "rendu", "moodu", "naalugu", "aidu"}
+
+_HINGLISH_STRONG = {
+    "kitna", "kitne", "kitni", "kiska", "kiske", "kiski", "kisko",
+    "kaun", "kya", "kyu", "kyun", "kab", "kahan", "kaise", "sabse",
+    "zyada", "jyada", "bikri", "munafa", "udhaar", "udhar", "bakaya",
+    "batao", "bataiye", "dikhao", "dikhayein", "chawal", "cheeni",
+    "shakkar", "namak", "doodh", "haldi", "mirch", "gehu", "sabun",
+    "aaj", "hafte", "mahine", "mahina", "kul", "mera", "meri", "mere",
+    "hamara", "uska", "unki", "unke", "unka", "apna", "saman", "saaman",
+    "samaan", "khareed", "paisa", "paise", "rupaye", "dijiye", "dena",
+    "milega", "bacha", "bache", "bakiya", "khatam", "nahi",
+}
+_HINGLISH_SUPPORT = {"kam", "tel", "hai", "hain", "tha", "thi", "hoga", "hua", "hui", "aur", "wala", "wali", "wale", "mein", "bhi"}
+
+_ENGLISH_STRONG = {
+    "what", "what's", "who", "who's", "which", "when", "where", "why", "how",
+    "show", "tell", "give", "list", "explain", "compare", "calculate", "please",
+    "highest", "lowest", "pending", "balance", "credit", "overdue", "reorder",
+    "average", "revenue", "customers", "customer", "items", "item", "products",
+    "product", "should", "could", "would", "need", "needs", "owe", "owes",
+    "today", "today's", "week", "month", "total", "margin", "margins", "number",
+    "is", "are", "was", "were", "has", "have", "did", "does", "my", "the", "this", "that",
+    "sales", "profit", "stock", "bill", "bills", "phone", "price", "prices",
+}
+
+
+def _detect_script_language(text: str) -> LangCode | None:
+    te_count = len(_TELUGU_SCRIPT_RE.findall(text))
+    hi_count = len(_DEVANAGARI_SCRIPT_RE.findall(text))
+    if te_count > 0 or hi_count > 0:
+        return "te" if te_count >= hi_count else "hi"
+    return None
+
+
+def detect_message_language(text: str) -> LangCode | None:
+    """Detect Telugu, Hindi, or English (including mixed-language & romanized text).
+
+    Returns None for very short/neutral follow-ups (e.g. 'Sales?', 'Raju?', '2?')
+    so the caller preserves the active conversation language.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    # 1. Explicit language request always wins (e.g. "Tell me in Hindi: ...").
+    for code, pattern in _EXPLICIT_LANG_PATTERNS:
+        if pattern.search(cleaned):
+            return code
+
+    # 2. Native script detection handles pure & mixed-script inputs (e.g. "Raju balance ఎంత?").
+    script_lang = _detect_script_language(cleaned)
+    if script_lang is not None:
+        return script_lang
+
+    # 3. Score Romanized Telugu (Tenglish), Romanized Hindi (Hinglish), and English.
+    words = [w.lower() for w in _LATIN_WORD_RE.findall(cleaned)]
+    if not words:
+        return None
+
+    te_score = sum(2 if w in _TENGLISH_STRONG else 1 if w in _TENGLISH_SUPPORT else 0 for w in words)
+    hi_score = sum(2 if w in _HINGLISH_STRONG else 1 if w in _HINGLISH_SUPPORT else 0 for w in words)
+    en_score = sum(1 for w in words if w in _ENGLISH_STRONG)
+
+    if te_score >= 2 and te_score > hi_score:
+        return "te"
+    if hi_score >= 2 and hi_score > te_score:
+        return "hi"
+    # Require >= 2 English marker words so a single noun follow-up like "Sales?" keeps prior language.
+    if en_score >= 2:
+        return "en"
+    return None
+
+
+def resolve_conversation_language(
+    question: str,
+    prior_history: list["ChatTurn"],
+    fallback_lang: LangCode,
+) -> LangCode:
+    """Detect language from the current question, or inherit the ongoing conversation language."""
+    detected = detect_message_language(question)
+    if detected is not None:
+        return detected
+
+    # Look back through user turns first, then assistant script, to preserve conversation language.
+    for turn in reversed(prior_history):
+        if turn.role == "user":
+            prev_lang = detect_message_language(turn.content)
+            if prev_lang is not None:
+                return prev_lang
+    for turn in reversed(prior_history):
+        if turn.role == "assistant":
+            script_lang = _detect_script_language(turn.content)
+            if script_lang is not None:
+                return script_lang
+
+    return fallback_lang
+
+
+def build_language_instruction(lang: LangCode) -> str:
+    if lang == "te":
+        return (
+            "CRITICAL LANGUAGE RULE: Respond in natural, conversational Telugu using Telugu script (తెలుగు లిపి). "
+            "Write the entire response — including 'answer', 'highlights', and 'followUps' — in Telugu script. "
+            "Do NOT translate the response into English or reply in English. "
+            "Even if the user mixed English words (like 'profit', 'stock', 'pending balance', 'phone'), "
+            "explain everything in natural Telugu script while keeping exact ₹ amounts, numbers, "
+            "product names, and customer names accurate."
+        )
+    if lang == "hi":
+        return (
+            "CRITICAL LANGUAGE RULE: Respond in natural, conversational Hindi using Devanagari script (देवनागरी लिपि). "
+            "Write the entire response — including 'answer', 'highlights', and 'followUps' — in Hindi Devanagari script. "
+            "Do NOT translate the response into English or reply in English. "
+            "Even if the user mixed English words (like 'profit', 'stock', 'pending balance', 'phone'), "
+            "explain everything in natural Hindi Devanagari script while keeping exact ₹ amounts, numbers, "
+            "product names, and customer names accurate."
+        )
+    return (
+        "CRITICAL LANGUAGE RULE: Respond in clear, natural English (Indian retail style). "
+        "Write 'answer', 'highlights', and 'followUps' in English while keeping exact ₹ amounts, "
+        "numbers, product names, and customer names accurate."
+    )
+
+# Leading greetings in English, Hindi (Devanagari), and Telugu that should be stripped
+# only on follow-up responses so the model never repeats a greeting mid-conversation.
+_LEADING_GREETING_RE = re.compile(
+    r"^\s*(?:"
+    r"namaste|namaskar(?:am)?|hello|hi+|hey|welcome|"
+    r"good\s+(?:morning|afternoon|evening)|"
+    r"नमस्ते|नमस्कार|हेलो|हैलो|हाय|प्रणाम|"
+    r"నమస్కారం|నమస్తే|హలో|హాయ్|వందనాలు"
+    r")"
+    r"(?:\s+(?:ji|garu|andi|sir|ma'am|madam|bhai|bhaiya|जी|గారు|అండి))?"
+    r"\s*[!,.\u0964:\-–—\n]+\s*",
+    re.IGNORECASE,
+)
+
+
+def strip_leading_greeting(text: str) -> str:
+    """Remove accidental leading greetings from follow-up AI responses."""
+    cleaned = text.strip()
+    for _ in range(2):
+        match = _LEADING_GREETING_RE.match(cleaned)
+        if not match:
+            break
+        remainder = cleaned[match.end():].lstrip()
+        if not remainder:
+            # Never erase the entire answer if it somehow contained only a greeting.
+            return cleaned
+        cleaned = remainder
+    if cleaned and "a" <= cleaned[0] <= "z":
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
+def compute_safe_offers(
+    raw_offers: list[dict[str, Any]],
+    products_by_id: dict[str, ProductInput],
+) -> list[dict[str, Any]]:
+    """Verify every AI-suggested offer mathematically so we never suggest losing money."""
+    verified: list[dict[str, Any]] = []
+    for idx, offer in enumerate(raw_offers[:5]):
+        items_out = []
+        original_total = 0.0
+        cost_total = 0.0
+
+        for item in offer.get("items", []):
+            pid = str(item.get("productId", ""))
+            qty = float(item.get("quantity", 1) or 1)
+            if qty <= 0:
+                continue
+            product = products_by_id.get(pid)
+            if not product:
+                continue
+            original_total += product.sellingPrice * qty
+            cost_total += product.costPrice * qty
+            items_out.append(
+                {
+                    "productId": product.id,
+                    "productName": product.name,
+                    "quantity": qty,
+                    "unit": product.unit,
+                    "sellingPrice": product.sellingPrice,
+                    "costPrice": product.costPrice,
+                }
+            )
+
+        if not items_out or original_total <= 0:
+            continue
+
+        raw_price = float(offer.get("offerPrice", original_total) or original_total)
+        # Enforce guardrail: offer price must stay below original total and yield at least 4% margin.
+        min_safe_price = round(cost_total * 1.04, 0)
+        safe_price = min(raw_price, original_total)
+        if safe_price < min_safe_price:
+            safe_price = min(original_total, min_safe_price)
+
+        estimated_profit = round(safe_price - cost_total, 2)
+        if estimated_profit <= 0:
+            continue
+
+        discount_amount = round(original_total - safe_price, 2)
+        discount_pct = round((discount_amount / original_total) * 100, 1) if original_total > 0 else 0.0
+        profit_margin_pct = round((estimated_profit / safe_price) * 100, 1) if safe_price > 0 else 0.0
+
+        verified.append(
+            {
+                "id": f"offer-{idx + 1}",
+                "title": str(offer.get("title", "Smart Combo Offer")).strip(),
+                "type": str(offer.get("type", "combo")).strip(),
+                "items": items_out,
+                "originalTotal": round(original_total, 2),
+                "offerPrice": round(safe_price, 2),
+                "discountAmount": discount_amount,
+                "discountPct": discount_pct,
+                "unitCostTotal": round(cost_total, 2),
+                "estimatedProfit": estimated_profit,
+                "profitMarginPct": profit_margin_pct,
+                "reasoning": str(offer.get("reasoning", "")).strip(),
+                "targetAudience": str(offer.get("targetAudience", "Regular shop customers")).strip(),
+                "promoMessage": str(offer.get("promoMessage", "")).strip(),
+            }
+        )
+    return verified
+
+
+# ---------- Endpoints ----------
+
+
+async def probe_gemini_reachable(api_key: str, model: str) -> tuple[bool, str]:
+    """Perform a lightweight metadata GET (zero generation tokens) to verify Gemini reachability."""
+    url = f"{GEMINI_API_BASE}/{model}"
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            response = await client.get(url, headers={"x-goog-api-key": api_key})
+    except httpx.TimeoutException:
+        return False, "Gemini API timed out."
+    except httpx.RequestError:
+        return False, "Cannot reach Gemini API from backend."
+
+    if response.status_code >= 400:
+        return False, f"Gemini API returned HTTP {response.status_code}."
+    return True, "Gemini API is reachable."
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    api_key = get_api_key()
+    model = get_model_name()
+    ai_configured = bool(api_key)
+
+    if not ai_configured:
+        return {
+            "status": "ok",
+            "provider": "gemini",
+            "model": model,
+            "aiConfigured": False,
+            "geminiReachable": False,
+            "aiAvailable": False,
+            "statusMessage": "Gemini API key is not configured on the backend server.",
+        }
+
+    gemini_reachable, message = await probe_gemini_reachable(api_key, model)
+    return {
+        "status": "ok",
+        "provider": "gemini",
+        "model": model,
+        "aiConfigured": True,
+        "geminiReachable": gemini_reachable,
+        "aiAvailable": gemini_reachable,
+        "statusMessage": message,
+    }
+
+
+@app.post("/api/ai/parse-bill")
+async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
+    catalog_summary = [
+        {
+            "id": p.id,
+            "name": p.name,
+            "aliases": p.aliases,
+            "unit": p.unit,
+            "sellingPrice": p.sellingPrice,
+            "costPrice": p.costPrice,
+            "stock": p.stock,
+        }
+        for p in req.products
+    ]
+    customers_summary = [
+        {"id": c.id, "name": c.name, "phone": c.phone, "balance": c.balance}
+        for c in req.customers
+    ]
+
+    system_instruction = (
+        "You are DukaanMitra AI, an expert multilingual Indian kirana shop billing parser. "
+        "You understand Telugu (script & transliteration), Hindi (Devanagari & Hinglish), "
+        "and English (including mixed code-switching like 'Raju gariki 2 kilo chawal udhaar').\n"
+        "Convert the shopkeeper's spoken/typed billing command into structured JSON strictly using "
+        "ONLY product IDs and customer IDs from the provided catalog/list when they match.\n"
+        "Rules:\n"
+        "- Handle Indian quantity words: ardha/aadha/half = 0.5, paav/quarter = 0.25, "
+        "oka/ek/one = 1, rendu/do/two = 2, moodu/teen/three = 3, etc.\n"
+        "- If spoken unit is grams (e.g. 500g) and catalog unit is 'kg', convert quantity to 0.5.\n"
+        "- If spoken unit is ml (e.g. 500ml) and catalog unit is 'L', convert quantity to 0.5.\n"
+        "- Detect paymentMode: 'credit' if words like udhaar/udhar/khata/baaki/baki/credit/ఖాతా/అప్పు/బాకీ appear; "
+        "'upi' if PhonePe/GPay/Paytm/UPI/online; 'cash' if cash/nagad/డబ్బులు; 'split' if partial cash + credit.\n"
+        "- If an item is not found in the catalog, still include it with productId '' and add a warning.\n"
+        "- Always respond with accurate numeric quantities. Never invent product IDs."
+    )
+
+    user_prompt = (
+        f"UI Language hint: {LANGUAGE_NAMES[req.language]}\n"
+        f"Voice/Text command: {req.transcript}\n\n"
+        f"PRODUCT CATALOG:\n{json.dumps(catalog_summary, ensure_ascii=False)}\n\n"
+        f"EXISTING CUSTOMERS:\n{json.dumps(customers_summary, ensure_ascii=False)}"
+    )
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "customerName": {"type": "STRING"},
+            "matchedCustomerId": {"type": "STRING"},
+            "paymentMode": {"type": "STRING", "enum": ["cash", "upi", "credit", "split"]},
+            "amountPaid": {"type": "NUMBER"},
+            "summary": {"type": "STRING"},
+            "warnings": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "items": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "productId": {"type": "STRING"},
+                        "spokenName": {"type": "STRING"},
+                        "quantity": {"type": "NUMBER"},
+                        "confidence": {"type": "STRING", "enum": ["high", "medium", "low"]},
+                        "note": {"type": "STRING"},
+                    },
+                    "required": ["productId", "spokenName", "quantity", "confidence"],
+                },
+            },
+        },
+        "required": ["customerName", "matchedCustomerId", "paymentMode", "items", "warnings", "summary"],
+    }
+
+    result = await call_gemini_json(
+        system_instruction=system_instruction,
+        user_prompt=user_prompt,
+        response_schema=schema,
+        temperature=0.1,
+    )
+
+    # Enrich matched products and customers with authoritative server-verified catalog prices.
+    products_by_id = {p.id: p for p in req.products}
+    customers_by_id = {c.id: c for c in req.customers}
+
+    matched_cid = str(result.get("matchedCustomerId", "") or "").strip()
+    customer_name = str(result.get("customerName", "") or "").strip()
+    if matched_cid in customers_by_id:
+        customer_name = customers_by_id[matched_cid].name
+    else:
+        matched_cid = ""
+
+    normalized_items = []
+    warnings = [str(w) for w in result.get("warnings", []) if str(w).strip()]
+    for item in result.get("items", []):
+        pid = str(item.get("productId", "") or "").strip()
+        qty = float(item.get("quantity", 0) or 0)
+        if qty <= 0:
+            continue
+        product = products_by_id.get(pid)
+        if product:
+            if qty > product.stock:
+                warnings.append(
+                    f"{product.name}: requested {qty} {product.unit}, only {product.stock} {product.unit} in stock."
+                )
+            normalized_items.append(
+                {
+                    "productId": product.id,
+                    "productName": product.name,
+                    "spokenName": str(item.get("spokenName", product.name)),
+                    "quantity": round(qty, 3),
+                    "unit": product.unit,
+                    "unitPrice": product.sellingPrice,
+                    "unitCost": product.costPrice,
+                    "confidence": item.get("confidence", "medium"),
+                    "note": str(item.get("note", "")),
+                    "matched": True,
+                }
+            )
+        else:
+            spoken = str(item.get("spokenName", "Unknown item"))
+            warnings.append(f"Could not match '{spoken}' to an inventory item. Please select it manually.")
+            normalized_items.append(
+                {
+                    "productId": "",
+                    "productName": spoken,
+                    "spokenName": spoken,
+                    "quantity": round(qty, 3),
+                    "unit": "piece",
+                    "unitPrice": 0,
+                    "unitCost": 0,
+                    "confidence": "low",
+                    "note": str(item.get("note", "Unmatched item")),
+                    "matched": False,
+                }
+            )
+
+    return {
+        "customerName": customer_name,
+        "matchedCustomerId": matched_cid,
+        "paymentMode": result.get("paymentMode", "cash"),
+        "amountPaid": float(result.get("amountPaid", 0) or 0),
+        "summary": str(result.get("summary", "")),
+        "warnings": list(dict.fromkeys(warnings)),
+        "items": normalized_items,
+    }
+
+
+@app.post("/api/ai/suggest-offers")
+async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
+    if not req.products:
+        raise HTTPException(status_code=400, detail={"message": "Add products to inventory first."})
+
+    products_by_id = {p.id: p for p in req.products}
+    enriched_catalog = []
+    for p in req.products:
+        margin_rs = round(p.sellingPrice - p.costPrice, 2)
+        margin_pct = round((margin_rs / p.sellingPrice) * 100, 1) if p.sellingPrice > 0 else 0.0
+        enriched_catalog.append(
+            {
+                "id": p.id,
+                "name": p.name,
+                "category": p.category,
+                "unit": p.unit,
+                "costPrice": p.costPrice,
+                "sellingPrice": p.sellingPrice,
+                "marginRs": margin_rs,
+                "marginPct": margin_pct,
+                "stock": p.stock,
+                "unitsSold30d": p.unitsSold30d,
+            }
+        )
+
+    system_instruction = (
+        "You are a retail merchandising strategist for small Indian kirana shops. "
+        "Design 4 practical, high-converting promotional offers (combo bundles, slow-mover clearance, "
+        "staples basket builder, or bulk discount) using ONLY the provided product IDs.\n"
+        "Every offer MUST preserve a healthy positive profit (offerPrice > sum of costPrice * qty). "
+        "Write titles, reasoning, targetAudience, and promoMessage (ready for WhatsApp/shop poster) in "
+        f"{LANGUAGE_NAMES[req.language]}."
+    )
+
+    user_prompt = (
+        f"Shop name: {req.shopName}\n"
+        f"Average bill value: Rs. {req.averageBillValue:.2f}\n"
+        f"Top selling products: {', '.join(req.topSellingProductNames) or 'N/A'}\n"
+        f"Slow moving products: {', '.join(req.slowMovingProductNames) or 'N/A'}\n\n"
+        f"INVENTORY WITH REAL COST & MARGIN:\n{json.dumps(enriched_catalog, ensure_ascii=False)}"
+    )
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "strategySummary": {"type": "STRING"},
+            "offers": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "title": {"type": "STRING"},
+                        "type": {"type": "STRING", "enum": ["combo", "bulk", "clearance", "festival"]},
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "productId": {"type": "STRING"},
+                                    "quantity": {"type": "NUMBER"},
+                                },
+                                "required": ["productId", "quantity"],
+                            },
+                        },
+                        "offerPrice": {"type": "NUMBER"},
+                        "reasoning": {"type": "STRING"},
+                        "targetAudience": {"type": "STRING"},
+                        "promoMessage": {"type": "STRING"},
+                    },
+                    "required": ["title", "type", "items", "offerPrice", "reasoning", "targetAudience", "promoMessage"],
+                },
+            },
+        },
+        "required": ["strategySummary", "offers"],
+    }
+
+    result = await call_gemini_json(
+        system_instruction=system_instruction,
+        user_prompt=user_prompt,
+        response_schema=schema,
+        temperature=0.4,
+    )
+
+    verified_offers = compute_safe_offers(result.get("offers", []), products_by_id)
+    return {
+        "strategySummary": str(result.get("strategySummary", "")),
+        "offers": verified_offers,
+    }
+
+
+@app.post("/api/ai/ask")
+async def ask_shop(req: AskShopRequest) -> dict[str, Any]:
+    # Exclude a trailing duplicate of the current question if a client included it in history.
+    prior_history = list(req.history)
+    if (
+        prior_history
+        and prior_history[-1].role == "user"
+        and prior_history[-1].content.strip() == req.question.strip()
+    ):
+        prior_history.pop()
+
+    is_first_response = not any(t.role == "assistant" for t in prior_history)
+    target_lang = resolve_conversation_language(req.question, prior_history, req.language)
+    language_instruction = build_language_instruction(target_lang)
+
+    if is_first_response:
+        greeting_rule = (
+            "This is the first response of a new conversation. Begin with one brief, natural "
+            "greeting matching the response language (e.g., 'Namaste!' in English, 'नमस्ते!' in Hindi, "
+            "or 'నమస్కారం!' in Telugu), then answer directly."
+        )
+    else:
+        greeting_rule = (
+            "This is a follow-up turn in an ongoing conversation where a greeting has already been shown. "
+            "Do NOT start with or repeat any greeting (no Namaste, Namaskar, Hello, Hi, Welcome, "
+            "नमस्ते, नमस्कार, हेलो, హలో, నమస్కారం, or నమస్తే). Maintain context from RECENT CHAT HISTORY "
+            "and answer naturally and directly."
+        )
+
+    system_instruction = (
+        f"{language_instruction}\n"
+        "You are DukaanMitra AI, a trusted, practical business advisor for an Indian kirana shopkeeper. "
+        "Answer the shopkeeper's question strictly using the LIVE SHOP RECORDS JSON provided below. "
+        "Never invent numbers or customers that are not in the data. If something isn't available, say so clearly. "
+        "Be concise, helpful, and actionable. Preserve all financial calculations, product names, "
+        "customer names, and ₹ currency values exactly.\n"
+        f"{greeting_rule}"
+    )
+
+    recent_history = [
+        {"role": t.role, "content": t.content} for t in prior_history[-10:]
+    ]
+
+    user_prompt = (
+        f"RESPONSE LANGUAGE: {LANGUAGE_NAMES[target_lang]}\n\n"
+        f"LIVE SHOP RECORDS:\n{json.dumps(req.shopContext, ensure_ascii=False)}\n\n"
+        f"RECENT CHAT HISTORY:\n{json.dumps(recent_history, ensure_ascii=False)}\n\n"
+        f"SHOPKEEPER QUESTION: {req.question}"
+    )
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "answer": {"type": "STRING"},
+            "highlights": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "followUps": {"type": "ARRAY", "items": {"type": "STRING"}},
+        },
+        "required": ["answer", "highlights", "followUps"],
+    }
+
+    result = await call_gemini_json(
+        system_instruction=system_instruction,
+        user_prompt=user_prompt,
+        response_schema=schema,
+        temperature=0.2,
+    )
+
+    answer = str(result.get("answer", "")).strip()
+    if not is_first_response:
+        answer = strip_leading_greeting(answer)
+
+    return {
+        "answer": answer,
+        "highlights": [str(h) for h in result.get("highlights", [])][:4],
+        "followUps": [str(f) for f in result.get("followUps", [])][:3],
+        "detectedLanguage": target_lang,
+    }
+
+
+@app.post("/api/ai/reminder")
+async def generate_reminder(req: ReminderRequest) -> dict[str, Any]:
+    system_instruction = (
+        "You write respectful, culturally appropriate WhatsApp payment reminder messages "
+        "for small Indian neighborhood kirana shops. Keep it short (3-5 lines), warm, clear about "
+        "the exact ₹ balance, include UPI ID if given, and never sound rude or threatening. "
+        f"Write the message in {LANGUAGE_NAMES[req.language]}."
+    )
+
+    user_prompt = (
+        f"Shop name: {req.shopName}\n"
+        f"Customer name: {req.customerName}\n"
+        f"Pending balance: Rs. {req.balance:.2f}\n"
+        f"Days since oldest unpaid credit: {req.overdueDays}\n"
+        f"Recent items: {', '.join(req.recentItems) or 'monthly groceries'}\n"
+        f"UPI ID: {req.upiId or 'Not provided'}\n"
+        f"Tone: {req.tone}"
+    )
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "message": {"type": "STRING"},
+        },
+        "required": ["message"],
+    }
+
+    result = await call_gemini_json(
+        system_instruction=system_instruction,
+        user_prompt=user_prompt,
+        response_schema=schema,
+        temperature=0.4,
+    )
+
+    return {
+        "message": str(result.get("message", "")),
+        "language": req.language,
+        "tone": req.tone,
+    }
