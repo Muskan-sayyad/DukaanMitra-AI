@@ -39,7 +39,12 @@ const AppContent: React.FC = () => {
           />
         );
       case 'reminders':
-        return <RemindersPage initialCustomerId={focusedCustomerId} />;
+        return (
+          <RemindersPage
+            initialCustomerId={focusedCustomerId}
+            onEditCustomer={openCustomer}
+          />
+        );
       case 'offers':
         return <OffersPage />;
       case 'ask-ai':

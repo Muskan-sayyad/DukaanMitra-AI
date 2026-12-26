@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -6,9 +6,18 @@ import {
   RotateCcw,
   ShieldCheck,
   Upload,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { AiStatusBadge } from '../components/StatusBadge';
 import { LANG_META } from '../data/translations';
+import {
+  checkTeluguTtsStatus,
+  getVoiceAvailability,
+  SETTINGS_SAVED_ANNOUNCEMENTS,
+  TTS_SAMPLE_MESSAGES,
+  type TeluguTtsBackendStatus,
+} from '../services/ttsService';
 import { exportShopStateJson, parseImportedState } from '../store/persistence';
 import { useShop } from '../store/ShopContext';
 import type { LangCode } from '../types/domain';
@@ -22,6 +31,11 @@ export const SettingsPage: React.FC = () => {
     aiHealth,
     aiChecking,
     refreshAiHealth,
+    voiceFeedbackEnabled,
+    lastAnnouncement,
+    announceSuccess,
+    announceSuccessAsync,
+    replayLastAnnouncement,
     updateSettings,
     importState,
     resetDemo,
@@ -34,13 +48,58 @@ export const SettingsPage: React.FC = () => {
   const [upiId, setUpiId] = useState(state.settings.upiId);
   const [saved, setSaved] = useState(false);
   const [backupMsg, setBackupMsg] = useState('');
+  const [ttsNotice, setTtsNotice] = useState('');
+  const [teluguTtsStatus, setTeluguTtsStatus] = useState<TeluguTtsBackendStatus | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!isOnline) {
+      setTeluguTtsStatus(null);
+      return;
+    }
+    void checkTeluguTtsStatus().then((status) => {
+      if (active) setTeluguTtsStatus(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOnline]);
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
     updateSettings({ shopName, ownerName, phone, address, upiId });
+    announceSuccess(SETTINGS_SAVED_ANNOUNCEMENTS[lang], lang);
     setSaved(true);
     window.setTimeout(() => setSaved(false), 2500);
+  };
+
+  const handleToggleVoiceFeedback = () => {
+    const next = !voiceFeedbackEnabled;
+    updateSettings({ voiceFeedbackEnabled: next });
+    setTtsNotice(next ? 'Voice feedback turned ON.' : 'Voice feedback muted.');
+    window.setTimeout(() => setTtsNotice(''), 2500);
+  };
+
+  const handleTestVoice = async () => {
+    setTtsNotice('Checking voice…');
+    const result = await announceSuccessAsync(TTS_SAMPLE_MESSAGES[lang], lang);
+    if (!result.spoken) {
+      setTtsNotice(
+        result.message ||
+          (result.reason === 'muted'
+            ? 'Turn Voice Feedback ON to hear announcements.'
+            : result.reason === 'unsupported'
+              ? 'Text-to-speech is not supported in this browser.'
+              : 'Could not play voice sample right now.'),
+      );
+    } else if (result.source === 'sarvam') {
+      setTtsNotice(`Playing sample via Sarvam AI Bulbul (${result.locale} fallback).`);
+    } else if (result.voiceName) {
+      setTtsNotice(`Playing sample using "${result.voiceName}" (${result.locale}).`);
+    } else {
+      setTtsNotice(`Playing sample (${result.locale}).`);
+    }
   };
 
   const handleExport = () => {
@@ -230,6 +289,108 @@ export const SettingsPage: React.FC = () => {
           )}
         </div>
       </form>
+
+      {/* Voice Feedback (Text-to-Speech) */}
+      <div className="rounded-3xl border border-[#e4e1d8] bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={`flex h-10 w-10 items-center justify-center rounded-xl ${
+                voiceFeedbackEnabled
+                  ? 'bg-[#e6f2ef] text-[#0f5f51]'
+                  : 'bg-[#f1efe8] text-[#5a6761]'
+              }`}
+            >
+              {voiceFeedbackEnabled ? (
+                <Volume2 className="h-5 w-5" />
+              ) : (
+                <VolumeX className="h-5 w-5" />
+              )}
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-[#18221e]">
+                Voice Feedback (Text-to-Speech)
+              </h2>
+              <p className="text-xs text-[#5a6761]">
+                Spoken confirmation for important successful actions in Telugu, Hindi, and English.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={voiceFeedbackEnabled}
+            aria-label="Toggle voice feedback"
+            onClick={handleToggleVoiceFeedback}
+            className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full transition ${
+              voiceFeedbackEnabled ? 'bg-[#0f5f51]' : 'bg-[#cbd2ce]'
+            }`}
+          >
+            <span
+              className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition ${
+                voiceFeedbackEnabled ? 'translate-x-7' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {(['te', 'hi', 'en'] as LangCode[]).map((code) => {
+            const avail = getVoiceAvailability(code);
+            return (
+              <div
+                key={code}
+                className="rounded-xl border border-[#efede6] bg-[#faf9f5] px-3 py-2 text-xs"
+              >
+                <div className="font-bold text-[#18221e]">
+                  {LANG_META[code].nativeLabel} ({avail.locale})
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#5a6761]">
+                  {!avail.supported
+                    ? code === 'te' && teluguTtsStatus?.configured
+                      ? `Sarvam AI fallback ready (${teluguTtsStatus.model})`
+                      : 'TTS unavailable in browser'
+                    : avail.hasLanguageMatch && avail.voice
+                      ? `Browser voice: ${avail.voice.name}`
+                      : code === 'te'
+                        ? !isOnline
+                          ? 'No local voice • Offline (Sarvam needs internet)'
+                          : teluguTtsStatus?.configured
+                            ? `No local voice • Sarvam AI ready (${teluguTtsStatus.model})`
+                            : teluguTtsStatus
+                              ? 'No local voice • Add SARVAM_API_KEY in server/.env'
+                              : 'No local voice • Backend TTS proxy offline'
+                        : 'No local voice (uses browser fallback)'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => void handleTestVoice()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#0f5f51] px-4 py-2 text-xs font-bold text-white hover:bg-[#0b4a3f]"
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            Test Voice ({LANG_META[lang].nativeLabel})
+          </button>
+          {lastAnnouncement && (
+            <button
+              type="button"
+              onClick={() => void replayLastAnnouncement()}
+              disabled={!voiceFeedbackEnabled}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-4 py-2 text-xs font-bold text-[#18221e] hover:bg-[#f1efe8] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Replay Latest
+            </button>
+          )}
+          {ttsNotice && <span className="text-xs font-semibold text-[#0b4a3f]">{ttsNotice}</span>}
+        </div>
+      </div>
 
       {/* Data Backup & Reset */}
       <div className="rounded-3xl border border-[#e4e1d8] bg-white p-5">

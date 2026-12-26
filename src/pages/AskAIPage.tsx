@@ -1,10 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bot, Loader2, Mic, MicOff, RotateCcw, Send, Sparkles, User } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  Loader2,
+  Mic,
+  MicOff,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Square,
+  User,
+  Volume2,
+} from 'lucide-react';
 import { LANG_META } from '../data/translations';
 import { askShopAI } from '../services/api';
+import {
+  detectSpeechLanguage,
+  speakAsync,
+  stop as stopSpeech,
+} from '../services/ttsService';
 import { startVoiceRecognition } from '../services/voiceService';
 import { useShop } from '../store/ShopContext';
 import type { ChatMessage, LangCode } from '../types/domain';
+import { OFFLINE_AI_MESSAGE } from '../utils/connectivity';
 
 const STARTER_QUESTIONS: Record<LangCode, string[]> = {
   en: [
@@ -32,13 +50,14 @@ function createWelcomeMessage(lang: LangCode): ChatMessage {
     id: `welcome-${Date.now()}`,
     role: 'assistant',
     content: DEFAULT_WELCOME_MESSAGE,
+    language: 'en',
     followUps: STARTER_QUESTIONS[lang],
     createdAt: new Date().toISOString(),
   };
 }
 
 export const AskAIPage: React.FC = () => {
-  const { state, lang } = useShop();
+  const { state, lang, isOnline, voiceFeedbackEnabled } = useShop();
   // Updated automatically from backend language detection — no manual picker needed.
   const [detectedLang, setDetectedLang] = useState<LangCode>(lang);
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createWelcomeMessage('en')]);
@@ -46,6 +65,12 @@ export const AskAIPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceError, setVoiceError] = useState('');
+
+  // Per-message TTS playback state so replay always reads the exact selected AI response.
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [playedMsgIds, setPlayedMsgIds] = useState<Record<string, boolean>>({});
+  const [ttsErrors, setTtsErrors] = useState<Record<string, string>>({});
+
   const stopRef = useRef<(() => void) | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -54,15 +79,71 @@ export const AskAIPage: React.FC = () => {
   }, [messages, loading]);
 
   useEffect(() => {
-    return () => stopRef.current?.();
+    return () => {
+      stopRef.current?.();
+      stopSpeech();
+    };
   }, []);
+
+  const handleStopSpeaking = () => {
+    stopSpeech();
+    setSpeakingMsgId(null);
+  };
+
+  const handleReadMessage = async (msg: ChatMessage) => {
+    if (msg.isError || !msg.content.trim()) return;
+
+    setTtsErrors((prev) => {
+      const next = { ...prev };
+      delete next[msg.id];
+      return next;
+    });
+
+    const targetLang = msg.language ?? detectSpeechLanguage(msg.content, detectedLang);
+    setSpeakingMsgId(msg.id);
+
+    const result = await speakAsync(msg.content, {
+      lang: targetLang,
+      enabled: voiceFeedbackEnabled,
+      isError: false,
+      requireMatchingVoice: targetLang !== 'en',
+      onEnd: () => {
+        setSpeakingMsgId((current) => (current === msg.id ? null : current));
+      },
+      onError: () => {
+        setSpeakingMsgId((current) => (current === msg.id ? null : current));
+        setTtsErrors((prev) => ({
+          ...prev,
+          [msg.id]: 'Audio playback failed in this browser.',
+        }));
+      },
+    });
+
+    if (!result.spoken) {
+      setSpeakingMsgId((current) => (current === msg.id ? null : current));
+      setTtsErrors((prev) => ({
+        ...prev,
+        [msg.id]:
+          result.message ||
+          (result.reason === 'muted'
+            ? 'Voice feedback is turned OFF in Settings.'
+            : 'Unable to read this message aloud in this browser.'),
+      }));
+      return;
+    }
+
+    setPlayedMsgIds((prev) => ({ ...prev, [msg.id]: true }));
+  };
 
   const handleNewChat = () => {
     if (loading) return;
     stopRef.current?.();
+    handleStopSpeaking();
     setListening(false);
     setVoiceError('');
     setInput('');
+    setTtsErrors({});
+    setPlayedMsgIds({});
     setDetectedLang(lang);
     setMessages([createWelcomeMessage('en')]);
   };
@@ -82,6 +163,21 @@ export const AskAIPage: React.FC = () => {
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setVoiceError('');
+
+    if (!isOnline) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          role: 'assistant',
+          content: OFFLINE_AI_MESSAGE,
+          isError: true,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -91,6 +187,8 @@ export const AskAIPage: React.FC = () => {
         state,
         history: priorMessages,
       });
+      const responseLang =
+        res.detectedLanguage ?? detectSpeechLanguage(res.answer, detectedLang);
       if (res.detectedLanguage) {
         setDetectedLang(res.detectedLanguage);
       }
@@ -100,6 +198,7 @@ export const AskAIPage: React.FC = () => {
           id: `a-${Date.now()}`,
           role: 'assistant',
           content: res.answer,
+          language: responseLang,
           highlights: res.highlights,
           followUps: res.followUps,
           createdAt: new Date().toISOString(),
@@ -170,6 +269,11 @@ export const AskAIPage: React.FC = () => {
       <div className="flex-1 space-y-4 overflow-y-auto rounded-3xl border border-[#e4e1d8] bg-white p-4 sm:p-5">
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
+          const isThisSpeaking = speakingMsgId === msg.id;
+          const hasPlayed = Boolean(playedMsgIds[msg.id]);
+          const msgTtsError = ttsErrors[msg.id];
+          const msgLang = msg.language ?? detectSpeechLanguage(msg.content, detectedLang);
+
           return (
             <div key={msg.id} className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
               {!isUser && (
@@ -197,6 +301,66 @@ export const AskAIPage: React.FC = () => {
                     ))}
                   </ul>
                 )}
+
+                {/* Per-message Read Aloud / Stop / Replay controls for AI responses */}
+                {!isUser && !msg.isError && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-[#e4e1d8]/80 pt-2">
+                    {isThisSpeaking ? (
+                      <>
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#e6f2ef] px-2.5 py-1 text-[11px] font-bold text-[#0b4a3f]">
+                          <Volume2 className="h-3 w-3 animate-pulse" />
+                          Speaking…
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleStopSpeaking}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          Stop
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleReadMessage(msg)}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#d9d5c8] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0b4a3f] transition hover:border-[#0f5f51] hover:bg-[#e6f2ef]"
+                        aria-label={hasPlayed ? 'Replay AI response' : 'Read AI response aloud'}
+                      >
+                        {hasPlayed ? (
+                          <>
+                            <RotateCcw className="h-3 w-3" />
+                            Replay ({LANG_META[msgLang].nativeLabel})
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="h-3 w-3" />
+                            Read Aloud ({LANG_META[msgLang].nativeLabel})
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    {isThisSpeaking && (
+                      <button
+                        type="button"
+                        onClick={() => void handleReadMessage(msg)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[#d9d5c8] bg-white px-2.5 py-1 text-[11px] font-bold text-[#5a6761] hover:border-[#0f5f51] hover:text-[#0b4a3f]"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Replay
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {msgTtsError && (
+                  <div className="flex items-start gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span>{msgTtsError}</span>
+                  </div>
+                )}
+
                 {msg.followUps && msg.followUps.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {msg.followUps.map((f, i) => (

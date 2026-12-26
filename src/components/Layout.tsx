@@ -10,6 +10,7 @@ import {
   Sparkles,
   Store,
   Users,
+  Volume2,
   WifiOff,
   AlertTriangle,
   X,
@@ -18,6 +19,7 @@ import { LANG_META, TRANSLATIONS } from '../data/translations';
 import { useShop } from '../store/ShopContext';
 import type { AppPage, LangCode } from '../types/domain';
 import { getConnectivityState } from '../utils/connectivity';
+import { PaymentNotifications } from './PaymentNotifications';
 import { AiStatusBadge } from './StatusBadge';
 
 interface LayoutProps {
@@ -27,7 +29,17 @@ interface LayoutProps {
 }
 
 export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, children }) => {
-  const { state, lang, setLang, isOnline, aiHealth, aiChecking } = useShop();
+  const {
+    state,
+    lang,
+    setLang,
+    isOnline,
+    aiHealth,
+    aiChecking,
+    voiceFeedbackEnabled,
+    lastAnnouncement,
+    replayLastAnnouncement,
+  } = useShop();
   const connectivity = getConnectivityState({ isOnline, checking: aiChecking, aiHealth });
   const [moreOpen, setMoreOpen] = useState(false);
   const t = TRANSLATIONS[lang];
@@ -111,6 +123,17 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
         </nav>
 
         <div className="border-t border-[#efede6] p-4">
+          {lastAnnouncement && voiceFeedbackEnabled && (
+            <button
+              type="button"
+              onClick={() => void replayLastAnnouncement()}
+              className="mb-3 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-3 py-2 text-xs font-bold text-[#0b4a3f] transition hover:bg-[#e6f2ef]"
+              title={lastAnnouncement.text}
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Replay Last Alert
+            </button>
+          )}
           <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#5a6761]">
             Language / భాష / भाषा
           </div>
@@ -189,6 +212,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
           )}
           {children}
         </main>
+        <PaymentNotifications />
       </div>
 
       {/* Mobile Bottom Navigation */}

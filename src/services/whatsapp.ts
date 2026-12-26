@@ -1,5 +1,32 @@
 import type { LangCode } from '../types/domain';
 import { formatINR } from '../store/calculations';
+import { normalizePhone } from '../utils/customerMatcher';
+
+const VALID_INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
+
+export const MISSING_REMINDER_PHONE_MESSAGE =
+  'Add a valid phone number to send this reminder.';
+
+export function buildValidatedWhatsAppReminderLink(
+  phone: string | null | undefined,
+  message: string,
+):
+  | { ok: true; url: string; normalizedPhone: string }
+  | { ok: false; error: string } {
+  const normalized = normalizePhone(phone);
+  if (!VALID_INDIAN_MOBILE_RE.test(normalized)) {
+    return {
+      ok: false,
+      error: MISSING_REMINDER_PHONE_MESSAGE,
+    };
+  }
+  const encoded = encodeURIComponent(message);
+  return {
+    ok: true,
+    url: `https://wa.me/91${normalized}?text=${encoded}`,
+    normalizedPhone: normalized,
+  };
+}
 
 export function buildFallbackReminderTemplate(params: {
   shopName: string;
@@ -29,8 +56,6 @@ export function buildFallbackReminderTemplate(params: {
 }
 
 export function buildWhatsAppLink(phone: string, message: string): string {
-  const digits = phone.replace(/\D/g, '');
-  const normalized = digits.length === 10 ? `91${digits}` : digits;
-  const encoded = encodeURIComponent(message);
-  return normalized ? `https://wa.me/${normalized}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+  const result = buildValidatedWhatsAppReminderLink(phone, message);
+  return result.ok ? result.url : '';
 }

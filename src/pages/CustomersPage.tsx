@@ -9,6 +9,7 @@ import {
   Search,
   Trash2,
   UserPlus,
+  Volume2,
   X,
 } from 'lucide-react';
 import { LANG_META } from '../data/translations';
@@ -20,6 +21,7 @@ import {
 } from '../store/calculations';
 import { useShop } from '../store/ShopContext';
 import type { Customer, LangCode } from '../types/domain';
+import { findMatchingCustomer, normalizePhone } from '../utils/customerMatcher';
 
 interface CustomersPageProps {
   initialCustomerId?: string | null;
@@ -30,7 +32,18 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   initialCustomerId,
   onJumpToReminders,
 }) => {
-  const { state, addCustomer, updateCustomer, deleteCustomer, recordLedgerEntry } = useShop();
+  const {
+    state,
+    lang,
+    addCustomer,
+    updateCustomer,
+    deleteCustomer,
+    recordLedgerEntry,
+    paymentNotificationHistory,
+    replayPaymentNotification,
+    clearPaymentNotificationHistory,
+    voiceFeedbackEnabled,
+  } = useShop();
   const [query, setQuery] = useState('');
   const [filterDueOnly, setFilterDueOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -49,6 +62,10 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     notes: '',
   });
   const [custError, setCustError] = useState('');
+  const [duplicateMatch, setDuplicateMatch] = useState<{
+    customer: Customer;
+    matchedBy: 'id' | 'phone' | 'name';
+  } | null>(null);
 
   // Record payment/credit form
   const [entryType, setEntryType] = useState<'payment' | 'credit'>('payment');
@@ -56,6 +73,9 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   const [entryMode, setEntryMode] = useState<'cash' | 'upi' | 'bank'>('upi');
   const [entryNote, setEntryNote] = useState('');
   const [entryFeedback, setEntryFeedback] = useState('');
+  const [entryError, setEntryError] = useState('');
+  // 'settings' uses Shop Settings defaultLanguage; 'customer' uses customer's preferredLanguage.
+  const [alertLangChoice, setAlertLangChoice] = useState<'settings' | 'customer' | LangCode>('settings');
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -105,6 +125,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
       notes: '',
     });
     setCustError('');
+    setDuplicateMatch(null);
     setCustomerModalOpen(true);
   };
 
@@ -119,18 +140,34 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
       notes: c.notes ?? '',
     });
     setCustError('');
+    setDuplicateMatch(null);
     setCustomerModalOpen(true);
   };
 
   const handleSaveCustomer = (e: React.FormEvent) => {
     e.preventDefault();
+    setDuplicateMatch(null);
     if (!custForm.name.trim()) return setCustError('Customer name is required.');
-    const digits = custForm.phone.replace(/\D/g, '');
-    if (digits.length < 10) return setCustError('Enter a valid 10-digit phone number.');
+    const normalizedPhone = normalizePhone(custForm.phone);
+    if (!normalizedPhone) return setCustError('Enter a valid 10-digit phone number.');
+
+    const existing = findMatchingCustomer(
+      state.customers,
+      { name: custForm.name, phone: normalizedPhone },
+      editingCustomer ? { excludeId: editingCustomer.id } : undefined,
+    );
+    if (existing) {
+      setDuplicateMatch(existing);
+      setCustError(
+        `A matching customer already exists (${existing.customer.name}, matched by ${existing.matchedBy}). Duplicate customers cannot be added.`,
+      );
+      return;
+    }
+
     const limit = Number(custForm.creditLimit);
     const data = {
       name: custForm.name.trim(),
-      phone: digits.slice(-10),
+      phone: normalizedPhone,
       preferredLanguage: custForm.preferredLanguage,
       address: custForm.address.trim(),
       creditLimit: Number.isFinite(limit) && limit >= 0 ? limit : 3000,
@@ -148,10 +185,16 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   const handleLedgerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCustomer) return;
-    const amt = Number(entryAmount);
-    if (!Number.isFinite(amt) || amt <= 0) return;
+    setEntryError('');
+    setEntryFeedback('');
 
-    recordLedgerEntry({
+    const amt = Number(entryAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setEntryError('Enter a valid amount greater than ₹0.');
+      return;
+    }
+
+    const result = recordLedgerEntry({
       customerId: selectedCustomer.id,
       entryType,
       amount: amt,
@@ -161,16 +204,26 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
         (entryType === 'payment'
           ? `Payment received via ${entryMode.toUpperCase()}`
           : 'Manual credit entry'),
+      announcementLanguage:
+        alertLangChoice === 'settings' || alertLangChoice === 'customer'
+          ? undefined
+          : alertLangChoice,
+      useCustomerLanguage: alertLangChoice === 'customer',
     });
+
+    if (!result.saved) {
+      setEntryError('Could not save this entry. Please check the amount and try again.');
+      return;
+    }
 
     setEntryAmount('');
     setEntryNote('');
     setEntryFeedback(
-      entryType === 'payment'
-        ? `Recorded ${formatINR(amt)} payment!`
+      result.paymentAlert
+        ? result.paymentAlert.displayMessage
         : `Added ${formatINR(amt)} credit entry.`,
     );
-    window.setTimeout(() => setEntryFeedback(''), 3000);
+    window.setTimeout(() => setEntryFeedback(''), 6000);
   };
 
   return (
@@ -247,7 +300,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                     <div className="truncate text-sm font-bold text-[#18221e]">{customer.name}</div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[#5a6761]">
                       <Phone className="h-3 w-3" />
-                      <span>{customer.phone}</span>
+                      <span>{customer.phone || 'No phone'}</span>
                       <span>• {LANG_META[customer.preferredLanguage].nativeLabel}</span>
                     </div>
                   </div>
@@ -294,7 +347,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                       </span>
                     </div>
                     <p className="mt-1 text-sm text-[#5a6761]">
-                      +91 {selectedCustomer.phone}
+                      {selectedCustomer.phone ? `+91 ${selectedCustomer.phone}` : 'No phone added'}
                       {selectedCustomer.address ? ` • ${selectedCustomer.address}` : ''}
                     </p>
                     {selectedCustomer.notes && (
@@ -440,6 +493,35 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                       Save
                     </button>
                   </div>
+                  {entryType === 'payment' && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[#5a6761]">
+                      <Volume2 className="h-3.5 w-3.5 text-[#0f5f51]" />
+                      <label htmlFor="payment-alert-lang">Voice Alert Language:</label>
+                      <select
+                        id="payment-alert-lang"
+                        value={alertLangChoice}
+                        onChange={(e) =>
+                          setAlertLangChoice(
+                            e.target.value as 'settings' | 'customer' | LangCode,
+                          )
+                        }
+                        className="rounded-lg border border-[#e4e1d8] bg-[#faf9f5] px-2 py-1 text-[11px] font-bold text-[#18221e] outline-none focus:border-[#0f5f51]"
+                      >
+                        <option value="settings">
+                          Settings Default ({LANG_META[lang].nativeLabel})
+                        </option>
+                        <option value="customer">
+                          Customer Preferred ({LANG_META[selectedCustomer.preferredLanguage].nativeLabel})
+                        </option>
+                        <option value="en">English</option>
+                        <option value="hi">हिन्दी (Hindi)</option>
+                        <option value="te">తెలుగు (Telugu)</option>
+                      </select>
+                    </div>
+                  )}
+                  {entryError && (
+                    <div className="text-xs font-bold text-rose-600">{entryError}</div>
+                  )}
                   {entryFeedback && (
                     <div className="text-xs font-bold text-[#0f5f51]">{entryFeedback}</div>
                   )}
@@ -507,6 +589,56 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                   </div>
                 )}
               </div>
+              {/* Session Payment Notification History */}
+              {paymentNotificationHistory.length > 0 && (
+                <div className="rounded-2xl border border-[#e4e1d8] bg-white p-5">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-extrabold uppercase tracking-wide text-[#5a6761]">
+                      Payment Confirmations ({paymentNotificationHistory.length})
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={clearPaymentNotificationHistory}
+                      className="cursor-pointer text-[11px] font-semibold text-[#5a6761] hover:text-rose-600"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  <div className="space-y-2">
+                    {paymentNotificationHistory.slice(0, 6).map((alert) => (
+                      <div
+                        key={alert.id}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                          alert.kind === 'partial'
+                            ? 'border-amber-200 bg-amber-50/60'
+                            : 'border-emerald-200 bg-[#e6f2ef]/50'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-[#18221e]">{alert.displayMessage}</div>
+                          <div className="mt-0.5 text-[11px] text-[#5a6761]">
+                            {new Date(alert.createdAt).toLocaleTimeString('en-IN', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                            {alert.paymentMode ? ` • ${alert.paymentMode.toUpperCase()}` : ''}
+                          </div>
+                        </div>
+                        {voiceFeedbackEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => replayPaymentNotification(alert)}
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[#e4e1d8] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0b4a3f] hover:bg-[#e6f2ef]"
+                          >
+                            <Volume2 className="h-3 w-3" />
+                            Replay
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -536,8 +668,22 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
             </div>
             <form onSubmit={handleSaveCustomer} className="space-y-3.5">
               {custError && (
-                <div className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-                  {custError}
+                <div className="space-y-2 rounded-xl bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                  <div>{custError}</div>
+                  {duplicateMatch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedId(duplicateMatch.customer.id);
+                        setDuplicateMatch(null);
+                        setCustError('');
+                        setCustomerModalOpen(false);
+                      }}
+                      className="cursor-pointer rounded-lg bg-[#0f5f51] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-[#0b4a3f]"
+                    >
+                      Open Existing Record: {duplicateMatch.customer.name}
+                    </button>
+                  )}
                 </div>
               )}
               <div>

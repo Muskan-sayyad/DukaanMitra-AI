@@ -7,9 +7,12 @@ prevents anyone viewing the webpage from stealing your API key.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +20,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -217,10 +221,32 @@ class ParseBillRequest(BaseModel):
     customers: list[CustomerInput] = Field(default_factory=list)
 
 
+class FrequentProductInput(BaseModel):
+    productId: str = ""
+    productName: str
+    totalQty: float = Field(default=0, ge=0)
+    purchaseCount: int = Field(default=0, ge=0)
+
+
+class CustomerOfferSummaryInput(BaseModel):
+    """Privacy-minimal customer summary — intentionally excludes phone, address, and notes."""
+    id: str
+    name: str
+    preferredLanguage: LangCode = "en"
+    outstandingBalance: float = Field(default=0.0, ge=0)
+    overdueDays: int = Field(default=0, ge=0)
+    totalSpending: float = Field(default=0.0, ge=0)
+    purchaseCount: int = Field(default=0, ge=0)
+    lastPurchaseDate: str | None = None
+    frequentlyPurchasedProducts: list[FrequentProductInput] = Field(default_factory=list)
+    hasPhone: bool = False
+
+
 class SuggestOffersRequest(BaseModel):
     shopName: str = "My Kirana Shop"
     language: LangCode = "en"
     products: list[ProductInput] = Field(default_factory=list)
+    customers: list[CustomerOfferSummaryInput] = Field(default_factory=list)
     topSellingProductNames: list[str] = Field(default_factory=list)
     slowMovingProductNames: list[str] = Field(default_factory=list)
     averageBillValue: float = 0.0
@@ -437,13 +463,19 @@ def strip_leading_greeting(text: str) -> str:
 def compute_safe_offers(
     raw_offers: list[dict[str, Any]],
     products_by_id: dict[str, ProductInput],
+    customers_by_id: dict[str, CustomerOfferSummaryInput] | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify every AI-suggested offer mathematically so we never suggest losing money."""
+    """Verify every AI-suggested offer deterministically for profit, stock, and customer IDs."""
     verified: list[dict[str, Any]] = []
-    for idx, offer in enumerate(raw_offers[:5]):
+    valid_customers = customers_by_id or {}
+
+    for idx, offer in enumerate(raw_offers[:6]):
         items_out = []
         original_total = 0.0
         cost_total = 0.0
+        stock_ok = True
+        max_bundles: int | None = None
+        safety_notes: list[str] = []
 
         for item in offer.get("items", []):
             pid = str(item.get("productId", ""))
@@ -453,6 +485,15 @@ def compute_safe_offers(
             product = products_by_id.get(pid)
             if not product:
                 continue
+            if product.stock <= 0 or qty > product.stock:
+                stock_ok = False
+                break
+            bundles_for_item = int(product.stock // qty)
+            max_bundles = (
+                bundles_for_item
+                if max_bundles is None
+                else min(max_bundles, bundles_for_item)
+            )
             original_total += product.sellingPrice * qty
             cost_total += product.costPrice * qty
             items_out.append(
@@ -466,15 +507,23 @@ def compute_safe_offers(
                 }
             )
 
-        if not items_out or original_total <= 0:
+        if not stock_ok or not items_out or original_total <= 0:
             continue
 
         raw_price = float(offer.get("offerPrice", original_total) or original_total)
-        # Enforce guardrail: offer price must stay below original total and yield at least 4% margin.
+        # Enforce guardrail: offer price must stay <= original total and yield at least 4% above cost.
         min_safe_price = round(cost_total * 1.04, 0)
         safe_price = min(raw_price, original_total)
+        price_adjusted = False
         if safe_price < min_safe_price:
             safe_price = min(original_total, min_safe_price)
+            price_adjusted = True
+            safety_notes.append(
+                f"Offer price adjusted up to Rs. {safe_price:.0f} to protect minimum profit margin."
+            )
+
+        if raw_price > original_total:
+            safety_notes.append("Offer price capped at regular selling total.")
 
         estimated_profit = round(safe_price - cost_total, 2)
         if estimated_profit <= 0:
@@ -483,6 +532,41 @@ def compute_safe_offers(
         discount_amount = round(original_total - safe_price, 2)
         discount_pct = round((discount_amount / original_total) * 100, 1) if original_total > 0 else 0.0
         profit_margin_pct = round((estimated_profit / safe_price) * 100, 1) if safe_price > 0 else 0.0
+
+        # Deterministically validate customer IDs against real shop records.
+        target_customer_ids: list[str] = []
+        target_customer_names: list[str] = []
+        for raw_cid in offer.get("targetCustomerIds", []) or []:
+            cid = str(raw_cid).strip()
+            if cid in valid_customers and cid not in target_customer_ids:
+                target_customer_ids.append(cid)
+                target_customer_names.append(valid_customers[cid].name)
+
+        # Validity window clamped to 1..30 days (default 7).
+        try:
+            validity_days = int(offer.get("validityDays", 7) or 7)
+        except (TypeError, ValueError):
+            validity_days = 7
+        validity_days = max(1, min(30, validity_days))
+        valid_until = (datetime.now(timezone.utc) + timedelta(days=validity_days)).date().isoformat()
+
+        # Reliable deterministic business benefit estimate.
+        if max_bundles is not None and max_bundles > 0:
+            sample_bundles = min(max_bundles, 5)
+            benefit_total = round(estimated_profit * sample_bundles, 0)
+            benefit_text = (
+                f"Estimated Rs. {benefit_total:.0f} profit per {sample_bundles} bundle(s) sold "
+                f"(up to {max_bundles} available in stock)."
+            )
+        else:
+            benefit_text = f"Estimated Rs. {estimated_profit:.0f} profit per bundle sold."
+
+        if offer.get("type") == "payment_recovery" and target_customer_ids:
+            recoverable = round(
+                sum(valid_customers[cid].outstandingBalance for cid in target_customer_ids), 0
+            )
+            if recoverable > 0:
+                benefit_text = f"Helps recover Rs. {recoverable:.0f} in pending balance while earning Rs. {estimated_profit:.0f}/bundle."
 
         verified.append(
             {
@@ -500,6 +584,15 @@ def compute_safe_offers(
                 "reasoning": str(offer.get("reasoning", "")).strip(),
                 "targetAudience": str(offer.get("targetAudience", "Regular shop customers")).strip(),
                 "promoMessage": str(offer.get("promoMessage", "")).strip(),
+                "targetCustomerIds": target_customer_ids,
+                "targetCustomerNames": target_customer_names,
+                "validityDays": validity_days,
+                "validUntil": valid_until,
+                "estimatedBusinessBenefit": benefit_text,
+                "profitSafetyStatus": "price_adjusted" if price_adjusted else "verified_safe",
+                "stockAvailable": True,
+                "maxBundlesInStock": max_bundles,
+                "safetyNotes": safety_notes,
             }
         )
     return verified
@@ -703,6 +796,7 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail={"message": "Add products to inventory first."})
 
     products_by_id = {p.id: p for p in req.products}
+    customers_by_id = {c.id: c for c in req.customers}
     enriched_catalog = []
     for p in req.products:
         margin_rs = round(p.sellingPrice - p.costPrice, 2)
@@ -722,12 +816,43 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
             }
         )
 
+    customer_summaries = [
+        {
+            "id": c.id,
+            "name": c.name,
+            "preferredLanguage": c.preferredLanguage,
+            "outstandingBalance": c.outstandingBalance,
+            "overdueDays": c.overdueDays,
+            "totalSpending": c.totalSpending,
+            "purchaseCount": c.purchaseCount,
+            "lastPurchaseDate": c.lastPurchaseDate,
+            "frequentlyPurchasedProducts": [
+                {
+                    "productName": fp.productName,
+                    "totalQty": fp.totalQty,
+                    "purchaseCount": fp.purchaseCount,
+                }
+                for fp in c.frequentlyPurchasedProducts[:4]
+            ],
+        }
+        for c in req.customers
+    ]
+
     system_instruction = (
         "You are a retail merchandising strategist for small Indian kirana shops. "
-        "Design 4 practical, high-converting promotional offers (combo bundles, slow-mover clearance, "
-        "staples basket builder, or bulk discount) using ONLY the provided product IDs.\n"
-        "Every offer MUST preserve a healthy positive profit (offerPrice > sum of costPrice * qty). "
-        "Write titles, reasoning, targetAudience, and promoMessage (ready for WhatsApp/shop poster) in "
+        "Design up to 6 practical, profitable promotional offers covering these categories where data supports them:\n"
+        "- payment_recovery: gentle bundle/incentive for customers with pending balances\n"
+        "- loyalty: reward top-spending or frequent repeat customers\n"
+        "- personalized: based on a customer's frequently purchased items\n"
+        "- slow_moving: pair slow-moving stock with fast sellers to clear inventory\n"
+        "- festival: seasonal/weekend family essentials basket\n"
+        "- repeat_purchase: encourage customers to buy staples again soon\n\n"
+        "STRICT RULES:\n"
+        "- Use ONLY provided product IDs with quantity <= available stock (never suggest out-of-stock items).\n"
+        "- Use ONLY provided customer IDs in targetCustomerIds (leave empty [] for shop-wide segments).\n"
+        "- Every offer MUST keep offerPrice safely above sum(costPrice * quantity) with healthy profit.\n"
+        "- Include validityDays between 2 and 14.\n"
+        "- Write title, reasoning, targetAudience, and promoMessage in "
         f"{LANGUAGE_NAMES[req.language]}."
     )
 
@@ -736,7 +861,8 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
         f"Average bill value: Rs. {req.averageBillValue:.2f}\n"
         f"Top selling products: {', '.join(req.topSellingProductNames) or 'N/A'}\n"
         f"Slow moving products: {', '.join(req.slowMovingProductNames) or 'N/A'}\n\n"
-        f"INVENTORY WITH REAL COST & MARGIN:\n{json.dumps(enriched_catalog, ensure_ascii=False)}"
+        f"INVENTORY WITH REAL COST, STOCK & MARGIN:\n{json.dumps(enriched_catalog, ensure_ascii=False)}\n\n"
+        f"PRIVACY-MINIMAL CUSTOMER SUMMARIES:\n{json.dumps(customer_summaries, ensure_ascii=False)}"
     )
 
     schema = {
@@ -749,7 +875,20 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
                     "type": "OBJECT",
                     "properties": {
                         "title": {"type": "STRING"},
-                        "type": {"type": "STRING", "enum": ["combo", "bulk", "clearance", "festival"]},
+                        "type": {
+                            "type": "STRING",
+                            "enum": [
+                                "payment_recovery",
+                                "loyalty",
+                                "personalized",
+                                "slow_moving",
+                                "festival",
+                                "repeat_purchase",
+                                "combo",
+                                "bulk",
+                                "clearance",
+                            ],
+                        },
                         "items": {
                             "type": "ARRAY",
                             "items": {
@@ -762,11 +901,21 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
                             },
                         },
                         "offerPrice": {"type": "NUMBER"},
+                        "validityDays": {"type": "INTEGER"},
+                        "targetCustomerIds": {"type": "ARRAY", "items": {"type": "STRING"}},
                         "reasoning": {"type": "STRING"},
                         "targetAudience": {"type": "STRING"},
                         "promoMessage": {"type": "STRING"},
                     },
-                    "required": ["title", "type", "items", "offerPrice", "reasoning", "targetAudience", "promoMessage"],
+                    "required": [
+                        "title",
+                        "type",
+                        "items",
+                        "offerPrice",
+                        "reasoning",
+                        "targetAudience",
+                        "promoMessage",
+                    ],
                 },
             },
         },
@@ -780,10 +929,13 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
         temperature=0.4,
     )
 
-    verified_offers = compute_safe_offers(result.get("offers", []), products_by_id)
+    raw_offers = result.get("offers", []) or []
+    verified_offers = compute_safe_offers(raw_offers, products_by_id, customers_by_id)
+    rejected_count = max(0, len(raw_offers[:6]) - len(verified_offers))
     return {
         "strategySummary": str(result.get("strategySummary", "")),
         "offers": verified_offers,
+        "rejectedCount": rejected_count,
     }
 
 
@@ -905,3 +1057,177 @@ async def generate_reminder(req: ReminderRequest) -> dict[str, Any]:
         "language": req.language,
         "tone": req.tone,
     }
+
+
+# ---------- Sarvam AI Telugu TTS Fallback ----------
+
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+_SARVAM_CODEC_MIME = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "aac": "audio/aac",
+    "opus": "audio/ogg",
+    "flac": "audio/flac",
+}
+# Small bounded LRU cache for repeated Telugu announcements (saves latency & credits).
+_TELUGU_TTS_CACHE: OrderedDict[tuple[str, str, str, str], tuple[bytes, str]] = OrderedDict()
+_TELUGU_TTS_CACHE_MAX = 32
+
+
+class TeluguTtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2500)
+    speaker: str | None = Field(default=None, max_length=64)
+
+
+def get_sarvam_api_key() -> str:
+    load_dotenv(BASE_DIR / ".env", override=False)
+    key = os.getenv("SARVAM_API_KEY", "").strip()
+    if not key or key == "your_sarvam_api_key_here":
+        return ""
+    return key
+
+
+def get_sarvam_tts_config() -> tuple[str, str, str]:
+    load_dotenv(BASE_DIR / ".env", override=False)
+    model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip() or "bulbul:v3"
+    speaker = os.getenv("SARVAM_TTS_SPEAKER", "priya").strip() or "priya"
+    codec = os.getenv("SARVAM_TTS_CODEC", "mp3").strip().lower() or "mp3"
+    if codec not in _SARVAM_CODEC_MIME:
+        codec = "mp3"
+    return model, speaker, codec
+
+
+async def synthesize_telugu_sarvam(
+    text: str,
+    speaker_override: str | None = None,
+) -> tuple[bytes, str]:
+    """Call Sarvam AI Bulbul REST API strictly server-side and return decoded audio bytes."""
+    api_key = get_sarvam_api_key()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "TTS_NOT_CONFIGURED",
+                "message": (
+                    "Telugu voice fallback is not configured. Add SARVAM_API_KEY in server/.env "
+                    "and restart the FastAPI server."
+                ),
+            },
+        )
+
+    model, default_speaker, codec = get_sarvam_tts_config()
+    speaker = (speaker_override or "").strip() or default_speaker
+    cache_key = (text, model, speaker, codec)
+
+    if cache_key in _TELUGU_TTS_CACHE:
+        _TELUGU_TTS_CACHE.move_to_end(cache_key)
+        return _TELUGU_TTS_CACHE[cache_key]
+
+    payload: dict[str, Any] = {
+        "text": text,
+        "language_code": "te-IN",
+        "model": model,
+        "speaker": speaker,
+        "output_audio_codec": codec,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                SARVAM_TTS_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "api-subscription-key": api_key,
+                },
+                json=payload,
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "code": "TTS_TIMEOUT",
+                "message": "Sarvam Telugu TTS timed out. Please try again.",
+            },
+        ) from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "TTS_NETWORK_ERROR",
+                "message": f"Could not reach Sarvam TTS service: {exc}",
+            },
+        ) from exc
+
+    if response.status_code >= 400:
+        try:
+            err_body = response.json()
+            err_msg = (
+                err_body.get("error", {}).get("message")
+                if isinstance(err_body.get("error"), dict)
+                else err_body.get("message") or response.text[:250]
+            )
+        except Exception:
+            err_msg = response.text[:250]
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "TTS_UPSTREAM_ERROR",
+                "message": f"Sarvam TTS returned HTTP {response.status_code}: {err_msg}",
+            },
+        )
+
+    try:
+        body = response.json()
+        audios = body.get("audios")
+        if not isinstance(audios, list) or not audios or not isinstance(audios[0], str):
+            raise ValueError("Missing base64 audio payload in response.")
+        audio_bytes = base64.b64decode(audios[0])
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "TTS_BAD_RESPONSE",
+                "message": f"Invalid audio response from Sarvam TTS: {exc}",
+            },
+        ) from exc
+
+    if not audio_bytes:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "TTS_EMPTY_AUDIO", "message": "Sarvam TTS returned empty audio."},
+        )
+
+    mime_type = _SARVAM_CODEC_MIME.get(codec, "audio/mpeg")
+    _TELUGU_TTS_CACHE[cache_key] = (audio_bytes, mime_type)
+    while len(_TELUGU_TTS_CACHE) > _TELUGU_TTS_CACHE_MAX:
+        _TELUGU_TTS_CACHE.popitem(last=False)
+    return audio_bytes, mime_type
+
+
+@app.get("/api/tts/status")
+async def tts_status() -> dict[str, Any]:
+    model, speaker, codec = get_sarvam_tts_config()
+    return {
+        "provider": "sarvam",
+        "language": "te-IN",
+        "model": model,
+        "speaker": speaker,
+        "codec": codec,
+        "configured": bool(get_sarvam_api_key()),
+    }
+
+
+@app.post("/api/tts/telugu")
+async def telugu_tts(req: TeluguTtsRequest) -> Response:
+    cleaned_text = req.text.strip()
+    if not cleaned_text:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "TTS_EMPTY_TEXT", "message": "Text cannot be empty."},
+        )
+    audio_bytes, mime_type = await synthesize_telugu_sarvam(cleaned_text, req.speaker)
+    return Response(
+        content=audio_bytes,
+        media_type=mime_type,
+        headers={"X-TTS-Provider": "sarvam"},
+    )

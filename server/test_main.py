@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from main import (
     ChatTurn,
+    CustomerOfferSummaryInput,
     ProductInput,
     app,
     compute_safe_offers,
@@ -320,11 +321,11 @@ def test_automatic_language_switching_across_consecutive_messages(monkeypatch):
         assert expected_prompt_hint in captured_systems[-1]
         assert body["answer"] == expected_answer
         # Never repeat Namaste / नमस्ते / నమస్కారం in any AI response.
-    for greeting in ("Namaste", "नमस्ते", "నమస్కారం"):
-        assert not body["answer"].startswith(greeting)
+        for greeting in ("Namaste", "नमस्ते", "నమస్కారం"):
+            assert not body["answer"].startswith(greeting)
 
-    history.append({"role": "user", "content": question})
-    history.append({"role": "assistant", "content": body["answer"]})
+        history.append({"role": "user", "content": question})
+        history.append({"role": "assistant", "content": body["answer"]})
 
 
 def test_health_reflects_real_gemini_reachability(monkeypatch):
@@ -353,3 +354,235 @@ def test_health_reflects_real_gemini_reachability(monkeypatch):
     assert body_up["geminiReachable"] is True
     assert body_up["aiAvailable"] is True
     assert "fake-test-key-not-real" not in str(body_up)
+
+
+def test_compute_safe_offers_stock_guardrail_and_customer_validation():
+    products = {
+        "p1": ProductInput(id="p1", name="Rice", unit="kg", costPrice=50, sellingPrice=65, stock=5),
+        "p2": ProductInput(id="p2", name="Zero Stock Item", unit="kg", costPrice=40, sellingPrice=60, stock=0),
+    }
+    customers = {
+        "c1": CustomerOfferSummaryInput(
+            id="c1",
+            name="Raju Yadav",
+            preferredLanguage="te",
+            outstandingBalance=900,
+            overdueDays=6,
+            totalSpending=2500,
+            purchaseCount=3,
+            hasPhone=True,
+        )
+    }
+
+    offers = compute_safe_offers(
+        [
+            # Unsafe: requests qty > available stock (must be rejected)
+            {
+                "title": "Overstock Bundle",
+                "type": "slow_moving",
+                "items": [{"productId": "p1", "quantity": 10}],
+                "offerPrice": 600,
+                "reasoning": "Too many units",
+                "targetAudience": "All",
+                "promoMessage": "Offer",
+            },
+            # Unsafe: zero stock product (must be rejected)
+            {
+                "title": "Out of Stock Promo",
+                "type": "combo",
+                "items": [{"productId": "p2", "quantity": 1}],
+                "offerPrice": 55,
+                "reasoning": "Not available",
+                "targetAudience": "All",
+                "promoMessage": "Offer",
+            },
+            # Valid stock, too low price (must adjust price up & filter invalid customer ID)
+            {
+                "title": "Recovery Basket",
+                "type": "payment_recovery",
+                "items": [{"productId": "p1", "quantity": 2}],
+                "offerPrice": 80,  # below cost 100
+                "validityDays": 5,
+                "targetCustomerIds": ["c1", "fake-customer-id", "c1"],
+                "reasoning": "Pending recovery",
+                "targetAudience": "Pending balance customers",
+                "promoMessage": "Clear dues and save!",
+            },
+        ],
+        products,
+        customers,
+    )
+
+    assert len(offers) == 1
+    offer = offers[0]
+    assert offer["profitSafetyStatus"] == "price_adjusted"
+    assert offer["estimatedProfit"] > 0
+    assert offer["targetCustomerIds"] == ["c1"]
+    assert offer["targetCustomerNames"] == ["Raju Yadav"]
+    assert offer["maxBundlesInStock"] == 2
+    assert offer["validityDays"] == 5
+    assert "900" in offer["estimatedBusinessBenefit"]
+    assert offer["safetyNotes"]
+
+
+def test_suggest_offers_endpoint_backward_compatible_and_privacy_safe(monkeypatch):
+    captured_prompts: list[str] = []
+
+    async def fake_call_gemini_json(*, system_instruction, user_prompt, response_schema=None, temperature=0.4):
+        captured_prompts.append(user_prompt)
+        return {
+            "strategySummary": "Focus on recovery and loyalty.",
+            "offers": [
+                {
+                    "title": "Loyal Rice Offer",
+                    "type": "loyalty",
+                    "items": [{"productId": "p1", "quantity": 2}],
+                    "offerPrice": 120,
+                    "validityDays": 7,
+                    "targetCustomerIds": ["c1", "nonexistent-id"],
+                    "reasoning": "Reward repeat customer",
+                    "targetAudience": "Loyal buyers",
+                    "promoMessage": "Thank you for shopping!",
+                },
+                {
+                    "title": "Invalid Stock Offer",
+                    "type": "slow_moving",
+                    "items": [{"productId": "p1", "quantity": 99}],
+                    "offerPrice": 5000,
+                    "reasoning": "Should be dropped",
+                    "targetAudience": "All",
+                    "promoMessage": "No stock",
+                },
+            ],
+        }
+
+    monkeypatch.setattr("main.call_gemini_json", fake_call_gemini_json)
+
+    # 1. Legacy payload (no customers field) still works seamlessly.
+    res_legacy = client.post(
+        "/api/ai/suggest-offers",
+        json={
+            "shopName": "Test Shop",
+            "language": "en",
+            "products": [{"id": "p1", "name": "Rice", "unit": "kg", "costPrice": 50, "sellingPrice": 65, "stock": 10}],
+        },
+    )
+    assert res_legacy.status_code == 200
+    assert len(res_legacy.json()["offers"]) == 1
+    assert res_legacy.json()["rejectedCount"] == 1
+    assert res_legacy.json()["offers"][0]["targetCustomerIds"] == []
+
+    # 2. Customer-aware payload validates customer IDs and never leaks phone numbers.
+    res_customers = client.post(
+        "/api/ai/suggest-offers",
+        json={
+            "shopName": "Test Shop",
+            "language": "en",
+            "products": [{"id": "p1", "name": "Rice", "unit": "kg", "costPrice": 50, "sellingPrice": 65, "stock": 10}],
+            "customers": [
+                {
+                    "id": "c1",
+                    "name": "Raju Yadav",
+                    "preferredLanguage": "te",
+                    "outstandingBalance": 750,
+                    "overdueDays": 4,
+                    "totalSpending": 2400,
+                    "purchaseCount": 3,
+                    "hasPhone": True,
+                }
+            ],
+        },
+    )
+    assert res_customers.status_code == 200
+    data = res_customers.json()
+    assert len(data["offers"]) == 1
+    assert data["offers"][0]["targetCustomerIds"] == ["c1"]
+    assert data["offers"][0]["targetCustomerNames"] == ["Raju Yadav"]
+    assert data["offers"][0]["profitSafetyStatus"] == "verified_safe"
+    assert "phone" not in captured_prompts[-1].lower()
+
+
+def test_tts_status_never_exposes_sarvam_key(monkeypatch):
+    monkeypatch.setattr("main.get_sarvam_api_key", lambda: "secret-sarvam-test-key")
+    res = client.get("/api/tts/status")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["provider"] == "sarvam"
+    assert body["language"] == "te-IN"
+    assert body["configured"] is True
+    assert "secret-sarvam-test-key" not in str(body)
+
+    monkeypatch.setattr("main.get_sarvam_api_key", lambda: "")
+    res_missing = client.get("/api/tts/status")
+    assert res_missing.status_code == 200
+    assert res_missing.json()["configured"] is False
+
+
+def test_telugu_tts_returns_503_when_key_missing(monkeypatch):
+    import main as server_main
+
+    server_main._TELUGU_TTS_CACHE.clear()
+    monkeypatch.setattr("main.get_sarvam_api_key", lambda: "")
+    res = client.post("/api/tts/telugu", json={"text": "నమస్కారం రాజు గారు"})
+    assert res.status_code == 503
+    assert res.json()["detail"]["code"] == "TTS_NOT_CONFIGURED"
+
+
+def test_telugu_tts_rejects_empty_text():
+    res = client.post("/api/tts/telugu", json={"text": "   "})
+    assert res.status_code == 422
+
+
+def test_telugu_tts_synthesizes_and_caches_audio(monkeypatch):
+    import base64
+    import main as server_main
+
+    server_main._TELUGU_TTS_CACHE.clear()
+    monkeypatch.setattr("main.get_sarvam_api_key", lambda: "fake-sarvam-key")
+    monkeypatch.setattr("main.get_sarvam_tts_config", lambda: ("bulbul:v3", "priya", "mp3"))
+
+    calls = {"count": 0}
+    fake_mp3 = b"ID3-fake-telugu-mp3-bytes"
+    b64_audio = base64.b64encode(fake_mp3).decode("ascii")
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"audios": [b64_audio]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls["count"] += 1
+            assert url == server_main.SARVAM_TTS_URL
+            assert headers["api-subscription-key"] == "fake-sarvam-key"
+            assert json["language_code"] == "te-IN"
+            assert json["model"] == "bulbul:v3"
+            assert json["speaker"] == "priya"
+            assert json["output_audio_codec"] == "mp3"
+            return FakeResponse()
+
+    monkeypatch.setattr("main.httpx.AsyncClient", FakeAsyncClient)
+
+    res1 = client.post("/api/tts/telugu", json={"text": "రాజు 200 రూపాయలు చెల్లించారు."})
+    assert res1.status_code == 200
+    assert res1.headers["content-type"] == "audio/mpeg"
+    assert res1.headers["x-tts-provider"] == "sarvam"
+    assert res1.content == fake_mp3
+    assert calls["count"] == 1
+
+    # Second identical call hits the in-memory LRU cache without calling Sarvam again.
+    res2 = client.post("/api/tts/telugu", json={"text": "రాజు 200 రూపాయలు చెల్లించారు."})
+    assert res2.status_code == 200
+    assert res2.content == fake_mp3
+    assert calls["count"] == 1

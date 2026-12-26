@@ -25,6 +25,7 @@ export function loadShopState(): ShopState {
       bills: parsed.bills,
       ledger: parsed.ledger,
       nextBillNumber: typeof parsed.nextBillNumber === 'number' ? parsed.nextBillNumber : 1001,
+      offerSendLogs: Array.isArray(parsed.offerSendLogs) ? parsed.offerSendLogs : [],
     };
   } catch {
     return createSeedState();
@@ -70,5 +71,6 @@ export function parseImportedState(rawJson: string): ShopState {
     bills: parsed.bills,
     ledger: parsed.ledger,
     nextBillNumber: typeof parsed.nextBillNumber === 'number' ? parsed.nextBillNumber : 1001,
+    offerSendLogs: Array.isArray(parsed.offerSendLogs) ? parsed.offerSendLogs : [],
   };
 }

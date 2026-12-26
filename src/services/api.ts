@@ -12,6 +12,11 @@ import type {
 } from '../types/domain';
 import { buildShopContextForAI, getCustomerBalance } from '../store/calculations';
 import { isBrowserOnline, OFFLINE_AI_MESSAGE } from '../utils/connectivity';
+import {
+  buildCustomerOfferSummaries,
+  getFastSellingProducts,
+  getSlowMovingProducts,
+} from '../utils/offerIntelligence';
 
 export class ApiError extends Error {
   status: number;
@@ -111,9 +116,9 @@ export async function suggestOffersWithAI(params: {
   language: LangCode;
 }): Promise<SuggestOffersResponse> {
   const { state, language } = params;
-  const sortedBySales = [...state.products].sort((a, b) => b.unitsSold30d - a.unitsSold30d);
-  const topNames = sortedBySales.slice(0, 4).map((p) => p.name);
-  const slowNames = sortedBySales.slice(-4).map((p) => p.name);
+  const topNames = getFastSellingProducts(state.products, 4).map((p) => p.name);
+  const slowNames = getSlowMovingProducts(state.products, 4).map((p) => p.name);
+  const customers = buildCustomerOfferSummaries(state);
   const avgBill =
     state.bills.length > 0
       ? state.bills.reduce((s, b) => s + b.total, 0) / state.bills.length
@@ -136,6 +141,7 @@ export async function suggestOffersWithAI(params: {
         lowStockThreshold: p.lowStockThreshold,
         unitsSold30d: p.unitsSold30d,
       })),
+      customers,
       topSellingProductNames: topNames,
       slowMovingProductNames: slowNames,
       averageBillValue: Math.round(avgBill),

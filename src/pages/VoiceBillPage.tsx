@@ -20,6 +20,15 @@ import {
 } from '../store/calculations';
 import { useShop } from '../store/ShopContext';
 import type { LangCode, PaymentMode, VoiceLangCode } from '../types/domain';
+import { OFFLINE_AI_MESSAGE } from '../utils/connectivity';
+import {
+  findMatchingCustomer,
+  findSimilarCustomerCandidates,
+  isWalkInName,
+  normalizePhone,
+} from '../utils/customerMatcher';
+
+const NEW_CUSTOMER_VALUE = '__new__';
 
 interface DraftLine {
   key: string;
@@ -48,7 +57,7 @@ const SAMPLE_COMMANDS: Array<{ lang: LangCode; label: string; text: string }> = 
 ];
 
 export const VoiceBillPage: React.FC = () => {
-  const { state, lang, createBill } = useShop();
+  const { state, lang, isOnline, createBill } = useShop();
   const [voiceLang, setVoiceLang] = useState<VoiceLangCode>(LANG_META[lang].voiceCode);
   const [transcript, setTranscript] = useState('');
   const [interimText, setInterimText] = useState('');
@@ -65,6 +74,9 @@ export const VoiceBillPage: React.FC = () => {
 
   // Editable bill cart state
   const [customerId, setCustomerId] = useState<string>('');
+  const [newCustomerName, setNewCustomerName] = useState('');
+  const [newCustomerPhone, setNewCustomerPhone] = useState('');
+  const [customerMatchNote, setCustomerMatchNote] = useState('');
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('cash');
   const [discount, setDiscount] = useState('0');
   const [amountPaid, setAmountPaid] = useState('');
@@ -133,11 +145,17 @@ export const VoiceBillPage: React.FC = () => {
       setInterimText('');
     }
 
-    setParsing(true);
-    setAiError('');
     setWarnings([]);
     setAiSummary('');
     setSavedNotice('');
+
+    if (!isOnline) {
+      setAiError(OFFLINE_AI_MESSAGE);
+      return;
+    }
+
+    setAiError('');
+    setParsing(true);
 
     const apiLang: LangCode =
       voiceLang === 'te-IN' ? 'te' : voiceLang === 'hi-IN' ? 'hi' : 'en';
@@ -151,7 +169,32 @@ export const VoiceBillPage: React.FC = () => {
         ledger: state.ledger,
       });
 
-      setCustomerId(parsed.matchedCustomerId || '');
+      const directMatch = findMatchingCustomer(state.customers, {
+        customerId: parsed.matchedCustomerId || null,
+        name: parsed.customerName || null,
+      });
+
+      if (directMatch) {
+        setCustomerId(directMatch.customer.id);
+        setNewCustomerName('');
+        setNewCustomerPhone('');
+        setCustomerMatchNote(
+          `Matched existing customer: ${directMatch.customer.name} (${directMatch.matchedBy}).`,
+        );
+      } else if (parsed.customerName && !isWalkInName(parsed.customerName)) {
+        setCustomerId(NEW_CUSTOMER_VALUE);
+        setNewCustomerName(parsed.customerName.trim());
+        setNewCustomerPhone('');
+        setCustomerMatchNote(
+          `New customer "${parsed.customerName.trim()}" detected — will be registered automatically when you save this bill.`,
+        );
+      } else {
+        setCustomerId('');
+        setNewCustomerName('');
+        setNewCustomerPhone('');
+        setCustomerMatchNote('');
+      }
+
       setPaymentMode(parsed.paymentMode);
       setAiSummary(parsed.summary);
       setWarnings(parsed.warnings);
@@ -223,21 +266,65 @@ export const VoiceBillPage: React.FC = () => {
         : grandTotal;
   const computedCredit = roundMoney(Math.max(0, grandTotal - computedPaid));
 
-  const selectedCustomer = state.customers.find((c) => c.id === customerId) ?? null;
+  const isNewCustomerMode = customerId === NEW_CUSTOMER_VALUE;
+  const selectedCustomer =
+    !isNewCustomerMode && customerId
+      ? state.customers.find((c) => c.id === customerId) ?? null
+      : null;
+
+  const newCustomerExistingMatch = isNewCustomerMode
+    ? findMatchingCustomer(state.customers, {
+        name: newCustomerName,
+        phone: newCustomerPhone,
+      })
+    : null;
+
+  const similarCandidates =
+    isNewCustomerMode && !newCustomerExistingMatch
+      ? findSimilarCustomerCandidates(state.customers, newCustomerName)
+      : [];
 
   const handleSaveBill = () => {
     if (builtItems.length === 0) return;
-    if (computedCredit > 0 && !selectedCustomer) {
-      setAiError('Please select a customer before saving a credit / udhaar bill.');
+
+    let targetCustomerId: string | null = selectedCustomer?.id ?? null;
+    let targetCustomerName = selectedCustomer?.name ?? 'Walk-in Customer';
+    let targetCustomerPhone = selectedCustomer?.phone ?? '';
+
+    if (isNewCustomerMode) {
+      const trimmedName = newCustomerName.trim();
+      if (!trimmedName || isWalkInName(trimmedName)) {
+        setAiError('Please enter a valid customer name to register, or choose Walk-in Customer.');
+        return;
+      }
+      const rawPhone = newCustomerPhone.trim();
+      const normalizedPhone = normalizePhone(rawPhone);
+      if (rawPhone && !normalizedPhone) {
+        setAiError('Enter a valid 10-digit phone number, or leave the phone field blank.');
+        return;
+      }
+      targetCustomerId = null;
+      targetCustomerName = trimmedName;
+      targetCustomerPhone = normalizedPhone;
+    }
+
+    const hasBillCustomer = Boolean(
+      targetCustomerId || (isNewCustomerMode && !isWalkInName(targetCustomerName)),
+    );
+
+    if (computedCredit > 0 && !hasBillCustomer) {
+      setAiError('Please select or register a customer before saving a credit / udhaar bill.');
       return;
     }
 
+    setAiError('');
     const billLang: LangCode =
       voiceLang === 'te-IN' ? 'te' : voiceLang === 'hi-IN' ? 'hi' : 'en';
 
-    createBill({
-      customerId: selectedCustomer?.id ?? null,
-      customerName: selectedCustomer?.name ?? 'Walk-in Customer',
+    const saveResult = createBill({
+      customerId: targetCustomerId,
+      customerName: targetCustomerName,
+      customerPhone: targetCustomerPhone,
       items: builtItems,
       discount: discountNum,
       amountPaid: computedPaid,
@@ -247,17 +334,29 @@ export const VoiceBillPage: React.FC = () => {
       language: billLang,
     });
 
+    const customerStatusText =
+      saveResult.status === 'created'
+        ? ` New customer "${saveResult.customerName}" registered!`
+        : saveResult.status === 'matched'
+          ? ` Linked to existing customer "${saveResult.customerName}".`
+          : '';
+
+    const paymentStatusText =
+      computedCredit > 0 && hasBillCustomer
+        ? ` ${formatINR(computedCredit)} added to ${saveResult.customerName}'s khata.`
+        : ' Paid in full.';
+
     setSavedNotice(
-      `Bill saved! Total ${formatINR(grandTotal)}${
-        computedCredit > 0 && selectedCustomer
-          ? ` — ${formatINR(computedCredit)} added to ${selectedCustomer.name}'s khata.`
-          : ' — Paid in full.'
-      }`,
+      `Bill saved! Total ${formatINR(grandTotal)}.${customerStatusText}${paymentStatusText}`,
     );
     setLines([]);
     setTranscript('');
     setAiSummary('');
     setWarnings([]);
+    setCustomerMatchNote('');
+    setNewCustomerName('');
+    setNewCustomerPhone('');
+    setCustomerId('');
     setDiscount('0');
     setAmountPaid('');
     setUsedVoice(false);
@@ -451,10 +550,19 @@ export const VoiceBillPage: React.FC = () => {
                 <label className="mb-1 block text-xs font-bold text-[#394540]">Customer</label>
                 <select
                   value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setCustomerId(nextVal);
+                    setCustomerMatchNote('');
+                    if (nextVal !== NEW_CUSTOMER_VALUE) {
+                      setNewCustomerName('');
+                      setNewCustomerPhone('');
+                    }
+                  }}
                   className="w-full rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-3 py-2 text-sm font-medium outline-none focus:border-[#0f5f51]"
                 >
                   <option value="">Walk-in Customer (Cash/UPI)</option>
+                  <option value={NEW_CUSTOMER_VALUE}>+ New Customer (Auto-register on save)</option>
                   {state.customers.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name} (Due: {formatINR(getCustomerBalance(c.id, state.ledger))})
@@ -484,6 +592,98 @@ export const VoiceBillPage: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {/* Customer Match Note & New Customer Registration Fields */}
+            {customerMatchNote && !isNewCustomerMode && (
+              <div className="mb-4 rounded-xl bg-[#e6f2ef]/70 px-3 py-2 text-xs font-semibold text-[#0b4a3f]">
+                {customerMatchNote}
+              </div>
+            )}
+
+            {isNewCustomerMode && (
+              <div className="mb-4 space-y-2.5 rounded-2xl border border-[#0f5f51]/25 bg-[#f4faf8] p-3.5">
+                <div className="text-xs font-bold text-[#0b4a3f]">
+                  New Customer Details (saved automatically with this bill)
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold text-[#394540]">
+                      Customer Name *
+                    </label>
+                    <input
+                      type="text"
+                      value={newCustomerName}
+                      onChange={(e) => setNewCustomerName(e.target.value)}
+                      placeholder="e.g. Suresh Reddy"
+                      className="w-full rounded-xl border border-[#d6e4df] bg-white px-3 py-2 text-sm outline-none focus:border-[#0f5f51]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold text-[#394540]">
+                      Phone Number (optional)
+                    </label>
+                    <input
+                      type="tel"
+                      value={newCustomerPhone}
+                      onChange={(e) => setNewCustomerPhone(e.target.value)}
+                      placeholder="10-digit mobile number"
+                      className="w-full rounded-xl border border-[#d6e4df] bg-white px-3 py-2 text-sm outline-none focus:border-[#0f5f51]"
+                    />
+                  </div>
+                </div>
+
+                {newCustomerExistingMatch && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <span>
+                      Matches existing customer{' '}
+                      <strong>{newCustomerExistingMatch.customer.name}</strong> (by{' '}
+                      {newCustomerExistingMatch.matchedBy}). Saving will link this bill instead of
+                      creating a duplicate.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomerId(newCustomerExistingMatch.customer.id);
+                        setNewCustomerName('');
+                        setNewCustomerPhone('');
+                        setCustomerMatchNote(
+                          `Linked to existing customer: ${newCustomerExistingMatch.customer.name}.`,
+                        );
+                      }}
+                      className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+                    >
+                      Use Existing
+                    </button>
+                  </div>
+                )}
+
+                {similarCandidates.length > 0 && (
+                  <div className="space-y-1.5 rounded-xl border border-[#e4e1d8] bg-white px-3 py-2 text-xs text-[#394540]">
+                    <div className="font-semibold text-[#5a6761]">
+                      Similar existing customer(s) — select one only if it&apos;s the same person:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {similarCandidates.slice(0, 4).map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => {
+                            setCustomerId(cand.id);
+                            setNewCustomerName('');
+                            setNewCustomerPhone('');
+                            setCustomerMatchNote(`Selected existing customer: ${cand.name}.`);
+                          }}
+                          className="cursor-pointer rounded-full border border-[#0f5f51]/30 bg-[#e6f2ef] px-2.5 py-1 text-[11px] font-bold text-[#0b4a3f] hover:border-[#0f5f51]"
+                        >
+                          {cand.name}
+                          {cand.phone ? ` (${cand.phone})` : ''}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Manual Quick Add Row */}
             <div className="mb-4 flex gap-2">

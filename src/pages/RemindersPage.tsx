@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Edit3,
   ExternalLink,
   Loader2,
   MessageCircle,
@@ -9,7 +11,10 @@ import {
 } from 'lucide-react';
 import { LANG_META } from '../data/translations';
 import { generateReminderWithAI } from '../services/api';
-import { buildFallbackReminderTemplate, buildWhatsAppLink } from '../services/whatsapp';
+import {
+  buildFallbackReminderTemplate,
+  buildValidatedWhatsAppReminderLink,
+} from '../services/whatsapp';
 import {
   formatINR,
   getCustomerBalance,
@@ -17,13 +22,18 @@ import {
 } from '../store/calculations';
 import { useShop } from '../store/ShopContext';
 import type { LangCode } from '../types/domain';
+import { OFFLINE_AI_MESSAGE } from '../utils/connectivity';
 
 interface RemindersPageProps {
   initialCustomerId?: string | null;
+  onEditCustomer?: (customerId: string) => void;
 }
 
-export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId }) => {
-  const { state } = useShop();
+export const RemindersPage: React.FC<RemindersPageProps> = ({
+  initialCustomerId,
+  onEditCustomer,
+}) => {
+  const { state, isOnline } = useShop();
 
   const dueCustomers = useMemo(() => {
     return state.customers
@@ -54,6 +64,9 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
   const [copied, setCopied] = useState(false);
 
   const active = dueCustomers.find((r) => r.customer.id === selectedId) ?? dueCustomers[0] ?? null;
+  const activeReminderLink = active
+    ? buildValidatedWhatsAppReminderLink(active.customer.phone, message)
+    : null;
 
   useEffect(() => {
     if (!active) {
@@ -91,6 +104,10 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
 
   const handleGenerateAI = async () => {
     if (!active) return;
+    if (!isOnline) {
+      setAiError(OFFLINE_AI_MESSAGE);
+      return;
+    }
     setLoadingAI(true);
     setAiError('');
     try {
@@ -145,6 +162,7 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
           <div className="space-y-2.5 lg:col-span-5">
             {dueCustomers.map((row) => {
               const isSelected = active?.customer.id === row.customer.id;
+              const phoneCheck = buildValidatedWhatsAppReminderLink(row.customer.phone, '');
               return (
                 <button
                   key={row.customer.id}
@@ -159,7 +177,8 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
                   <div className="min-w-0">
                     <div className="truncate font-bold text-[#18221e]">{row.customer.name}</div>
                     <div className="mt-0.5 text-xs text-[#5a6761]">
-                      +91 {row.customer.phone} • {LANG_META[row.customer.preferredLanguage].nativeLabel}
+                      {phoneCheck.ok ? `+91 ${phoneCheck.normalizedPhone}` : 'No valid phone'} •{' '}
+                      {LANG_META[row.customer.preferredLanguage].nativeLabel}
                     </div>
                   </div>
                   <div className="shrink-0 text-right">
@@ -263,6 +282,28 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
                 />
               </div>
 
+              {activeReminderLink && !activeReminderLink.ok && (
+                <div
+                  role="alert"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900"
+                >
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                    {activeReminderLink.error}
+                  </span>
+                  {onEditCustomer && (
+                    <button
+                      type="button"
+                      onClick={() => onEditCustomer(active.customer.id)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-amber-700"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Edit Phone Number
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="mt-4 flex flex-wrap gap-2.5">
                 <button
                   type="button"
@@ -281,15 +322,27 @@ export const RemindersPage: React.FC<RemindersPageProps> = ({ initialCustomerId 
                     </>
                   )}
                 </button>
-                <a
-                  href={buildWhatsAppLink(active.customer.phone, message)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#16a34a] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[#15803d]"
-                >
-                  <ExternalLink className="h-4 w-4" />
-                  Open in WhatsApp
-                </a>
+                {activeReminderLink?.ok ? (
+                  <a
+                    href={activeReminderLink.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#16a34a] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[#15803d]"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    Open in WhatsApp
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    className="inline-flex cursor-not-allowed items-center gap-2 rounded-xl bg-[#cbd2ce] px-5 py-2.5 text-sm font-bold text-white opacity-80"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    Open in WhatsApp
+                  </button>
+                )}
               </div>
             </div>
           )}
