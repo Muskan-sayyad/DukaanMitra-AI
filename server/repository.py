@@ -1,10 +1,14 @@
-"""Transactional database repository for DukaanMitra AI.
+"""Multi-shop isolated transactional database repository for DukaanMitra AI.
 
-Design rules:
-- Customer balance is ALWAYS derived from ledger_entries (sum(credit) - sum(payment)).
+Security & design rules:
+- EVERY function requires a non-empty `shop_id` derived server-side from a verified JWT.
+  Functions fail closed (raise ValueError) if `shop_id` is missing.
+- EVERY query, update, delete, and foreign-key lookup filters explicitly by `row.shop_id == shop_id`.
+  Cross-shop IDs are treated as non-existent (never read, modified, or linked).
+- Customer balance is ALWAYS derived from shop-scoped ledger_entries (sum(credit) - sum(payment)).
 - payments rows mirror payment ledger_entries 1-to-1 for audit metadata (never double-counted).
-- migrate_snapshot() is strictly INSERT-ONLY (skips existing IDs/phones/bill numbers; never overwrites or deletes).
-- create_bill_atomic() updates customer, bill, bill_items, products, ledger_entries, and next_bill_number in ONE transaction.
+- Strict customer matching: phone-first without falling through to name; unambiguous exact full name only.
+- migrate_snapshot() is strictly INSERT-ONLY within the authenticated shop (never overwrites or deletes).
 """
 
 from __future__ import annotations
@@ -54,6 +58,13 @@ _WALK_IN_NAMES = {
 _NON_WORD_RE = re.compile(r"[^\w\s\u0900-\u097F\u0C00-\u0C7F]+", re.UNICODE)
 
 
+def _require_shop_id(shop_id: str) -> str:
+    clean = str(shop_id or "").strip()
+    if not clean:
+        raise ValueError("shop_id is required for every repository operation.")
+    return clean
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -64,6 +75,18 @@ def _round_money(value: float) -> float:
 
 def _uid(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
+
+
+def _shop_scoped_id(session: Session, model: Any, shop_id: str, requested_id: str | None, prefix: str) -> str:
+    """Use requested_id if unused or already owned by shop_id; otherwise generate a collision-free ID."""
+    candidate = str(requested_id or "").strip()
+    if not candidate:
+        return _uid(prefix)
+    existing = session.get(model, candidate)
+    if existing is None or existing.shop_id == shop_id:
+        return candidate
+    # Different shop owns `candidate` — never collide or expose it; allocate shop-prefixed ID.
+    return f"{shop_id[:8]}-{candidate}"[:160]
 
 
 def normalize_phone(phone: str | None) -> str:
@@ -100,28 +123,42 @@ def is_walk_in_name(name: str | None) -> bool:
     return normalize_name(name) in _WALK_IN_NAMES
 
 
+def _get_owned(session: Session, model: Any, shop_id: str, row_id: str | None) -> Any | None:
+    if not row_id:
+        return None
+    row = session.get(model, str(row_id))
+    if row is None or row.shop_id != shop_id:
+        return None
+    return row
+
+
 def _find_customer_match(
     session: Session,
+    shop_id: str,
     *,
     customer_id: str | None = None,
     name: str | None = None,
     phone: str | None = None,
     exclude_id: str | None = None,
 ) -> CustomerRow | None:
-    """Strict customer matching (never partial/fuzzy):
-    1. Exact explicit customer_id match.
-    2. If a valid 10-digit phone is provided: match ONLY by exact normalized phone.
-       If no match, return None (NEVER fall through to name — same name + different phone stays separate).
-    3. If NO phone is provided: match ONLY by exact normalized full name, and only when unambiguous (1 match).
+    """Strict shop-scoped customer matching (never partial/fuzzy):
+    1. Exact explicit customer_id match belonging to shop_id.
+    2. If a valid 10-digit phone is provided: match ONLY by exact normalized phone in shop_id.
+       Never fall through to name (same name + different phone stays separate).
+    3. If NO phone is provided: match ONLY by exact normalized full name in shop_id when unambiguous (1 match).
     """
+    shop_id = _require_shop_id(shop_id)
     if customer_id and customer_id != exclude_id:
-        found = session.get(CustomerRow, customer_id)
-        if found:
+        found = _get_owned(session, CustomerRow, shop_id, customer_id)
+        if found is not None:
             return found
 
     norm_phone = normalize_phone(phone)
     if norm_phone:
-        stmt = select(CustomerRow).where(CustomerRow.phone == norm_phone)
+        stmt = select(CustomerRow).where(
+            CustomerRow.shop_id == shop_id,
+            CustomerRow.phone == norm_phone,
+        )
         if exclude_id:
             stmt = stmt.where(CustomerRow.id != exclude_id)
         return session.execute(stmt).scalar_one_or_none()
@@ -129,7 +166,7 @@ def _find_customer_match(
     if name and not is_walk_in_name(name):
         target = normalize_name(name)
         if target:
-            stmt = select(CustomerRow)
+            stmt = select(CustomerRow).where(CustomerRow.shop_id == shop_id)
             if exclude_id:
                 stmt = stmt.where(CustomerRow.id != exclude_id)
             matches = [row for row in session.execute(stmt).scalars() if normalize_name(row.name) == target]
@@ -139,10 +176,14 @@ def _find_customer_match(
     return None
 
 
-def compute_customer_balance(session: Session, customer_id: str) -> float:
+def compute_customer_balance(session: Session, shop_id: str, customer_id: str) -> float:
+    shop_id = _require_shop_id(shop_id)
     entries = (
         session.execute(
-            select(LedgerEntryRow).where(LedgerEntryRow.customer_id == customer_id)
+            select(LedgerEntryRow).where(
+                LedgerEntryRow.shop_id == shop_id,
+                LedgerEntryRow.customer_id == customer_id,
+            )
         )
         .scalars()
         .all()
@@ -294,14 +335,18 @@ def serialize_offer(row: OfferRow) -> dict[str, Any]:
     }
 
 
-def _get_or_create_settings(session: Session) -> ShopSettingsRow:
-    row = session.get(ShopSettingsRow, "default")
+def _get_or_create_settings(session: Session, shop_id: str) -> ShopSettingsRow:
+    shop_id = _require_shop_id(shop_id)
+    row = session.execute(
+        select(ShopSettingsRow).where(ShopSettingsRow.shop_id == shop_id)
+    ).scalar_one_or_none()
     if row is not None:
         return row
     row = ShopSettingsRow(
-        id="default",
-        shop_name="Sri Lakshmi Kirana & General Store",
-        owner_name="Venkatesh Rao",
+        id=f"{shop_id}:default",
+        shop_id=shop_id,
+        shop_name="My Kirana Shop",
+        owner_name="Shopkeeper",
         phone="",
         address="",
         upi_id="",
@@ -316,29 +361,103 @@ def _get_or_create_settings(session: Session) -> ShopSettingsRow:
     return row
 
 
-def get_full_state(session: Session) -> dict[str, Any]:
-    counts = get_table_counts(session)
-    settings_row = session.get(ShopSettingsRow, "default")
+def get_table_counts(session: Session, shop_id: str) -> dict[str, int]:
+    shop_id = _require_shop_id(shop_id)
+    return {
+        "settings": session.execute(
+            select(func.count()).select_from(ShopSettingsRow).where(ShopSettingsRow.shop_id == shop_id)
+        ).scalar_one(),
+        "customers": session.execute(
+            select(func.count()).select_from(CustomerRow).where(CustomerRow.shop_id == shop_id)
+        ).scalar_one(),
+        "products": session.execute(
+            select(func.count()).select_from(ProductRow).where(ProductRow.shop_id == shop_id)
+        ).scalar_one(),
+        "bills": session.execute(
+            select(func.count()).select_from(BillRow).where(BillRow.shop_id == shop_id)
+        ).scalar_one(),
+        "billItems": session.execute(
+            select(func.count()).select_from(BillItemRow).where(BillItemRow.shop_id == shop_id)
+        ).scalar_one(),
+        "ledger": session.execute(
+            select(func.count()).select_from(LedgerEntryRow).where(LedgerEntryRow.shop_id == shop_id)
+        ).scalar_one(),
+        "payments": session.execute(
+            select(func.count()).select_from(PaymentRow).where(PaymentRow.shop_id == shop_id)
+        ).scalar_one(),
+        "offers": session.execute(
+            select(func.count()).select_from(OfferRow).where(OfferRow.shop_id == shop_id)
+        ).scalar_one(),
+        "offerSendLogs": session.execute(
+            select(func.count()).select_from(OfferSendLogRow).where(OfferSendLogRow.shop_id == shop_id)
+        ).scalar_one(),
+    }
+
+
+def get_full_state(session: Session, shop_id: str) -> dict[str, Any]:
+    shop_id = _require_shop_id(shop_id)
+    counts = get_table_counts(session, shop_id)
+    settings_row = session.execute(
+        select(ShopSettingsRow).where(ShopSettingsRow.shop_id == shop_id)
+    ).scalar_one_or_none()
+    # A brand-new shop has default settings row; consider hasData true when settings exist OR any domain rows exist.
     has_data = settings_row is not None or any(
         counts[k] > 0 for k in ("customers", "products", "bills", "ledger", "offerSendLogs", "offers")
     )
 
-    products = session.execute(select(ProductRow).order_by(ProductRow.name.asc())).scalars().all()
-    customers = session.execute(select(CustomerRow).order_by(desc(CustomerRow.created_at))).scalars().all()
-    bills = (
+    products = (
         session.execute(
-            select(BillRow).options(selectinload(BillRow.items)).order_by(desc(BillRow.created_at))
+            select(ProductRow).where(ProductRow.shop_id == shop_id).order_by(ProductRow.name.asc())
         )
         .scalars()
         .all()
     )
-    ledger = session.execute(select(LedgerEntryRow).order_by(desc(LedgerEntryRow.created_at))).scalars().all()
-    offer_logs = (
-        session.execute(select(OfferSendLogRow).order_by(desc(OfferSendLogRow.prepared_at)))
+    customers = (
+        session.execute(
+            select(CustomerRow)
+            .where(CustomerRow.shop_id == shop_id)
+            .order_by(desc(CustomerRow.created_at))
+        )
         .scalars()
         .all()
     )
-    offers = session.execute(select(OfferRow).order_by(desc(OfferRow.created_at))).scalars().all()
+    bills = (
+        session.execute(
+            select(BillRow)
+            .where(BillRow.shop_id == shop_id)
+            .options(selectinload(BillRow.items))
+            .order_by(desc(BillRow.created_at))
+        )
+        .scalars()
+        .all()
+    )
+    ledger = (
+        session.execute(
+            select(LedgerEntryRow)
+            .where(LedgerEntryRow.shop_id == shop_id)
+            .order_by(desc(LedgerEntryRow.created_at))
+        )
+        .scalars()
+        .all()
+    )
+    offer_logs = (
+        session.execute(
+            select(OfferSendLogRow)
+            .where(OfferSendLogRow.shop_id == shop_id)
+            .order_by(desc(OfferSendLogRow.prepared_at))
+        )
+        .scalars()
+        .all()
+    )
+    offers = (
+        session.execute(
+            select(OfferRow)
+            .where(OfferRow.shop_id == shop_id)
+            .order_by(desc(OfferRow.created_at))
+        )
+        .scalars()
+        .all()
+    )
 
     return {
         "hasData": has_data,
@@ -354,25 +473,12 @@ def get_full_state(session: Session) -> dict[str, Any]:
     }
 
 
-def get_table_counts(session: Session) -> dict[str, int]:
-    return {
-        "settings": session.execute(select(func.count()).select_from(ShopSettingsRow)).scalar_one(),
-        "customers": session.execute(select(func.count()).select_from(CustomerRow)).scalar_one(),
-        "products": session.execute(select(func.count()).select_from(ProductRow)).scalar_one(),
-        "bills": session.execute(select(func.count()).select_from(BillRow)).scalar_one(),
-        "billItems": session.execute(select(func.count()).select_from(BillItemRow)).scalar_one(),
-        "ledger": session.execute(select(func.count()).select_from(LedgerEntryRow)).scalar_one(),
-        "payments": session.execute(select(func.count()).select_from(PaymentRow)).scalar_one(),
-        "offers": session.execute(select(func.count()).select_from(OfferRow)).scalar_one(),
-        "offerSendLogs": session.execute(select(func.count()).select_from(OfferSendLogRow)).scalar_one(),
-    }
-
-
 # ---------- Settings ----------
 
 
-def update_settings(session: Session, patch: dict[str, Any]) -> dict[str, Any]:
-    row = _get_or_create_settings(session)
+def update_settings(session: Session, shop_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    shop_id = _require_shop_id(shop_id)
+    row = _get_or_create_settings(session, shop_id)
     field_map = {
         "shopName": "shop_name",
         "ownerName": "owner_name",
@@ -395,12 +501,23 @@ def update_settings(session: Session, patch: dict[str, Any]) -> dict[str, Any]:
 # ---------- Products ----------
 
 
-def upsert_product(session: Session, data: dict[str, Any]) -> dict[str, Any]:
-    pid = str(data.get("id") or _uid("prod"))
-    row = session.get(ProductRow, pid)
+def upsert_product(session: Session, shop_id: str, data: dict[str, Any], *, is_update: bool = False) -> dict[str, Any]:
+    shop_id = _require_shop_id(shop_id)
     now = _now_iso()
+    requested_id = str(data.get("id") or "").strip()
+
+    if is_update and requested_id:
+        existing_any = session.get(ProductRow, requested_id)
+        if existing_any is not None and existing_any.shop_id != shop_id:
+            raise KeyError("Product not found.")
+        row = existing_any
+        pid = requested_id
+    else:
+        pid = _shop_scoped_id(session, ProductRow, shop_id, requested_id, "prod")
+        row = _get_owned(session, ProductRow, shop_id, pid)
+
     if row is None:
-        row = ProductRow(id=pid, updated_at=now)
+        row = ProductRow(id=pid, shop_id=shop_id, updated_at=now)
         session.add(row)
     row.name = str(data["name"]).strip()
     row.aliases = list(data.get("aliases") or [])
@@ -417,8 +534,9 @@ def upsert_product(session: Session, data: dict[str, Any]) -> dict[str, Any]:
     return serialize_product(row)
 
 
-def delete_product(session: Session, product_id: str) -> bool:
-    row = session.get(ProductRow, product_id)
+def delete_product(session: Session, shop_id: str, product_id: str) -> bool:
+    shop_id = _require_shop_id(shop_id)
+    row = _get_owned(session, ProductRow, shop_id, product_id)
     if row is None:
         return False
     session.delete(row)
@@ -429,11 +547,13 @@ def delete_product(session: Session, product_id: str) -> bool:
 # ---------- Customers ----------
 
 
-def create_customer(session: Session, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Create customer if no exact phone/normalized-name match exists. Returns (customer, created)."""
+def create_customer(session: Session, shop_id: str, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Create customer in shop_id if no strict match exists in shop_id. Returns (customer, created)."""
+    shop_id = _require_shop_id(shop_id)
     norm_phone = normalize_phone(data.get("phone"))
     existing = _find_customer_match(
         session,
+        shop_id,
         customer_id=data.get("id"),
         name=data.get("name"),
         phone=norm_phone,
@@ -441,9 +561,11 @@ def create_customer(session: Session, data: dict[str, Any]) -> tuple[dict[str, A
     if existing:
         return serialize_customer(existing), False
 
+    cid = _shop_scoped_id(session, CustomerRow, shop_id, data.get("id"), "cust")
     now = _now_iso()
     row = CustomerRow(
-        id=str(data.get("id") or _uid("cust")),
+        id=cid,
+        shop_id=shop_id,
         name=str(data["name"]).strip(),
         phone=norm_phone,
         preferred_language=str(data.get("preferredLanguage") or "en"),
@@ -459,13 +581,15 @@ def create_customer(session: Session, data: dict[str, Any]) -> tuple[dict[str, A
     return serialize_customer(row), True
 
 
-def update_customer(session: Session, customer_id: str, data: dict[str, Any]) -> dict[str, Any]:
-    row = session.get(CustomerRow, customer_id)
+def update_customer(session: Session, shop_id: str, customer_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    shop_id = _require_shop_id(shop_id)
+    row = _get_owned(session, CustomerRow, shop_id, customer_id)
     if row is None:
         raise KeyError("Customer not found.")
     norm_phone = normalize_phone(data.get("phone"))
     dup = _find_customer_match(
         session,
+        shop_id,
         name=data.get("name"),
         phone=norm_phone,
         exclude_id=customer_id,
@@ -485,8 +609,9 @@ def update_customer(session: Session, customer_id: str, data: dict[str, Any]) ->
     return serialize_customer(row)
 
 
-def delete_customer(session: Session, customer_id: str) -> bool:
-    row = session.get(CustomerRow, customer_id)
+def delete_customer(session: Session, shop_id: str, customer_id: str) -> bool:
+    shop_id = _require_shop_id(shop_id)
+    row = _get_owned(session, CustomerRow, shop_id, customer_id)
     if row is None:
         return False
     session.delete(row)
@@ -497,15 +622,16 @@ def delete_customer(session: Session, customer_id: str) -> bool:
 # ---------- Atomic Bills, Items, Stock Deduction & Credit Ledger ----------
 
 
-def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    """Create a bill, match/auto-register customer, deduct stock, and write credit ledger in ONE transaction."""
+def create_bill_atomic(session: Session, shop_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a bill inside shop_id atomically (strict ownership checks on customer & products)."""
+    shop_id = _require_shop_id(shop_id)
     items_input: list[dict[str, Any]] = payload.get("items") or []
     if not items_input:
         raise ValueError("Bill must contain at least one item.")
 
-    settings_row = _get_or_create_settings(session)
+    settings_row = _get_or_create_settings(session, shop_id)
     now = _now_iso()
-    bill_id = str(payload.get("id") or _uid("bill"))
+    bill_id = _shop_scoped_id(session, BillRow, shop_id, payload.get("id"), "bill")
     bill_number = f"DM-{settings_row.next_bill_number}"
 
     subtotal = _round_money(sum(float(i["lineTotal"]) for i in items_input))
@@ -518,6 +644,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
     norm_phone = normalize_phone(payload.get("customerPhone"))
     existing = _find_customer_match(
         session,
+        shop_id,
         customer_id=payload.get("customerId"),
         name=payload.get("customerName"),
         phone=norm_phone,
@@ -535,6 +662,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
     elif not is_walk_in_name(payload.get("customerName")):
         created_customer = CustomerRow(
             id=_uid("cust"),
+            shop_id=shop_id,
             name=str(payload["customerName"]).strip(),
             phone=norm_phone,
             preferred_language=str(payload.get("language") or "en"),
@@ -551,6 +679,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
 
     bill_row = BillRow(
         id=bill_id,
+        shop_id=shop_id,
         bill_number=bill_number,
         customer_id=resolved_customer_id,
         customer_name=resolved_customer_name,
@@ -571,7 +700,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
 
     for idx, item in enumerate(items_input):
         pid = str(item.get("productId") or "").strip() or None
-        product = session.get(ProductRow, pid) if pid else None
+        product = _get_owned(session, ProductRow, shop_id, pid) if pid else None
         qty = float(item["quantity"])
         if product is not None:
             product.stock = _round_money(max(0.0, product.stock - qty))
@@ -581,6 +710,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
         session.add(
             BillItemRow(
                 id=f"{bill_id}-item-{idx + 1}",
+                shop_id=shop_id,
                 bill_id=bill_id,
                 product_id=product.id if product else None,
                 product_name=str(item["productName"]),
@@ -597,6 +727,7 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
     if resolved_customer_id and credit_amount > 0:
         ledger_row = LedgerEntryRow(
             id=_uid("led"),
+            shop_id=shop_id,
             customer_id=resolved_customer_id,
             entry_type="credit",
             amount=credit_amount,
@@ -625,30 +756,35 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
 # ---------- Atomic Ledger & Payment Audit Records ----------
 
 
-def record_ledger_entry_atomic(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    """Record a credit or payment entry atomically. Payments also save a 1-to-1 audit receipt."""
+def record_ledger_entry_atomic(session: Session, shop_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Record a shop-scoped credit or payment entry atomically. Rejects foreign customer_ids."""
+    shop_id = _require_shop_id(shop_id)
     amount = _round_money(float(payload.get("amount", 0)))
     if amount <= 0:
         raise ValueError("Amount must be greater than zero.")
 
-    customer = session.get(CustomerRow, str(payload["customerId"]))
+    customer = _get_owned(session, CustomerRow, shop_id, str(payload["customerId"]))
     if customer is None:
         raise KeyError("Customer not found.")
 
-    entry_id = str(payload.get("id") or _uid("led"))
-    existing = session.get(LedgerEntryRow, entry_id)
-    if existing is not None:
+    requested_id = str(payload.get("id") or "").strip()
+    existing_owned = _get_owned(session, LedgerEntryRow, shop_id, requested_id) if requested_id else None
+    if existing_owned is not None:
         return {
-            "entry": serialize_ledger_entry(existing),
+            "entry": serialize_ledger_entry(existing_owned),
             "duplicate": True,
-            "remainingBalance": compute_customer_balance(session, customer.id),
+            "remainingBalance": compute_customer_balance(session, shop_id, customer.id),
         }
 
+    entry_id = _shop_scoped_id(session, LedgerEntryRow, shop_id, requested_id, "led")
     entry_type = str(payload["entryType"])
     if entry_type not in ("credit", "payment"):
         raise ValueError("entryType must be 'credit' or 'payment'.")
 
-    previous_balance = compute_customer_balance(session, customer.id)
+    bill_id = payload.get("billId")
+    safe_bill_id = bill_id if (bill_id and _get_owned(session, BillRow, shop_id, bill_id)) else None
+
+    previous_balance = compute_customer_balance(session, shop_id, customer.id)
     now = str(payload.get("createdAt") or _now_iso())
     note = str(payload.get("note") or "").strip() or (
         "Payment received" if entry_type == "payment" else "Manual credit added"
@@ -657,11 +793,12 @@ def record_ledger_entry_atomic(session: Session, payload: dict[str, Any]) -> dic
 
     ledger_row = LedgerEntryRow(
         id=entry_id,
+        shop_id=shop_id,
         customer_id=customer.id,
         entry_type=entry_type,
         amount=amount,
         payment_mode=payment_mode,
-        bill_id=payload.get("billId"),
+        bill_id=safe_bill_id,
         note=note,
         created_at=now,
     )
@@ -681,9 +818,10 @@ def record_ledger_entry_atomic(session: Session, payload: dict[str, Any]) -> dic
 
         payment_row = PaymentRow(
             id=_uid("pay"),
+            shop_id=shop_id,
             ledger_entry_id=entry_id,
             customer_id=customer.id,
-            bill_id=payload.get("billId"),
+            bill_id=safe_bill_id,
             amount=amount,
             payment_mode=payment_mode,
             previous_balance=previous_balance,
@@ -711,14 +849,20 @@ def record_ledger_entry_atomic(session: Session, payload: dict[str, Any]) -> dic
 # ---------- Offers & WhatsApp Tracking Logs ----------
 
 
-def save_offers(session: Session, offers: list[dict[str, Any]], language: str = "en") -> list[dict[str, Any]]:
+def save_offers(
+    session: Session,
+    shop_id: str,
+    offers: list[dict[str, Any]],
+    language: str = "en",
+) -> list[dict[str, Any]]:
+    shop_id = _require_shop_id(shop_id)
     now = _now_iso()
     saved: list[dict[str, Any]] = []
     for raw in offers:
-        oid = str(raw.get("id") or _uid("offer"))
-        row = session.get(OfferRow, oid)
+        oid = _shop_scoped_id(session, OfferRow, shop_id, raw.get("id"), "offer")
+        row = _get_owned(session, OfferRow, shop_id, oid)
         if row is None:
-            row = OfferRow(id=oid, created_at=str(raw.get("createdAt") or now))
+            row = OfferRow(id=oid, shop_id=shop_id, created_at=str(raw.get("createdAt") or now))
             session.add(row)
         row.title = str(raw.get("title") or "Smart Offer")
         row.type = str(raw.get("type") or "combo")
@@ -750,8 +894,9 @@ def save_offers(session: Session, offers: list[dict[str, Any]], language: str = 
     return saved
 
 
-def set_offer_reviewed(session: Session, offer_id: str, reviewed: bool) -> dict[str, Any] | None:
-    row = session.get(OfferRow, offer_id)
+def set_offer_reviewed(session: Session, shop_id: str, offer_id: str, reviewed: bool) -> dict[str, Any] | None:
+    shop_id = _require_shop_id(shop_id)
+    row = _get_owned(session, OfferRow, shop_id, offer_id)
     if row is None:
         return None
     row.reviewed = bool(reviewed)
@@ -760,20 +905,26 @@ def set_offer_reviewed(session: Session, offer_id: str, reviewed: bool) -> dict[
     return serialize_offer(row)
 
 
-def upsert_offer_send_log(session: Session, log: dict[str, Any]) -> dict[str, Any]:
+def upsert_offer_send_log(session: Session, shop_id: str, log: dict[str, Any]) -> dict[str, Any]:
+    shop_id = _require_shop_id(shop_id)
     status = str(log.get("status") or "")
     if status not in ("prepared", "whatsapp_opened"):
         raise ValueError("Status must be 'prepared' or 'whatsapp_opened'.")
 
-    log_id = str(log["id"])
-    row = session.get(OfferSendLogRow, log_id)
+    requested_id = str(log["id"])
+    existing_any = session.get(OfferSendLogRow, requested_id)
+    if existing_any is not None and existing_any.shop_id != shop_id:
+        raise KeyError("Offer log not found.")
+    row = existing_any
+
     cid = str(log.get("customerId") or "").strip() or None
-    if cid and session.get(CustomerRow, cid) is None:
+    if cid and _get_owned(session, CustomerRow, shop_id, cid) is None:
         cid = None
 
     if row is None:
         row = OfferSendLogRow(
-            id=log_id,
+            id=requested_id,
+            shop_id=shop_id,
             offer_id=str(log["offerId"]),
             offer_title=str(log["offerTitle"]),
             customer_id=cid,
@@ -796,11 +947,12 @@ def upsert_offer_send_log(session: Session, log: dict[str, Any]) -> dict[str, An
     return serialize_offer_send_log(row)
 
 
-# ---------- Safe, Insert-Only Migration from localStorage ----------
+# ---------- Safe, Insert-Only Shop-Scoped Migration from localStorage ----------
 
 
-def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Safely insert localStorage records into PostgreSQL WITHOUT overwriting or deleting existing rows."""
+def migrate_snapshot(session: Session, shop_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Safely insert localStorage records into shop_id WITHOUT overwriting or deleting any existing rows."""
+    shop_id = _require_shop_id(shop_id)
     now = _now_iso()
     inserted = {
         "settings": 0,
@@ -815,13 +967,17 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
     }
     skipped = {k: 0 for k in inserted}
 
-    # 1. Settings (insert only if singleton row does not already exist)
+    # 1. Settings (insert only if shop has no settings row yet; otherwise only advance next_bill_number upward)
     settings_in = snapshot.get("settings")
     if isinstance(settings_in, dict):
-        if session.get(ShopSettingsRow, "default") is None:
+        existing_settings = session.execute(
+            select(ShopSettingsRow).where(ShopSettingsRow.shop_id == shop_id)
+        ).scalar_one_or_none()
+        if existing_settings is None:
             session.add(
                 ShopSettingsRow(
-                    id="default",
+                    id=f"{shop_id}:default",
+                    shop_id=shop_id,
                     shop_name=str(settings_in.get("shopName") or "My Kirana Shop"),
                     owner_name=str(settings_in.get("ownerName") or "Shopkeeper"),
                     phone=str(settings_in.get("phone") or ""),
@@ -837,34 +993,42 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
             inserted["settings"] = 1
         else:
             skipped["settings"] = 1
-            # Only advance next_bill_number upward so new bills never collide.
-            existing_settings = session.get(ShopSettingsRow, "default")
             incoming_seq = int(snapshot.get("nextBillNumber") or 1001)
-            if existing_settings and incoming_seq > existing_settings.next_bill_number:
+            if incoming_seq > existing_settings.next_bill_number:
                 existing_settings.next_bill_number = incoming_seq
 
     session.flush()
 
-    # 2. Customers (skip existing ID or duplicate non-empty phone)
+    # 2. Customers (skip existing ID or duplicate non-empty phone WITHIN shop_id)
     customer_id_map: dict[str, str] = {}
     for c in snapshot.get("customers") or []:
-        cid = str(c["id"])
+        raw_cid = str(c["id"])
         norm_phone = normalize_phone(c.get("phone"))
-        if session.get(CustomerRow, cid) is not None:
-            customer_id_map[cid] = cid
+        existing_owned = _get_owned(session, CustomerRow, shop_id, raw_cid)
+        if existing_owned is not None:
+            customer_id_map[raw_cid] = existing_owned.id
             skipped["customers"] += 1
             continue
         if norm_phone:
             dup = session.execute(
-                select(CustomerRow).where(CustomerRow.phone == norm_phone)
+                select(CustomerRow).where(
+                    CustomerRow.shop_id == shop_id,
+                    CustomerRow.phone == norm_phone,
+                )
             ).scalar_one_or_none()
             if dup is not None:
-                customer_id_map[cid] = dup.id
+                customer_id_map[raw_cid] = dup.id
                 skipped["customers"] += 1
                 continue
+        cid = _shop_scoped_id(session, CustomerRow, shop_id, raw_cid, "cust")
+        if session.get(CustomerRow, cid) is not None and _get_owned(session, CustomerRow, shop_id, cid) is not None:
+            customer_id_map[raw_cid] = cid
+            skipped["customers"] += 1
+            continue
         session.add(
             CustomerRow(
                 id=cid,
+                shop_id=shop_id,
                 name=str(c["name"]).strip(),
                 phone=norm_phone,
                 preferred_language=str(c.get("preferredLanguage") or "en"),
@@ -875,20 +1039,28 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
                 updated_at=now,
             )
         )
-        customer_id_map[cid] = cid
+        customer_id_map[raw_cid] = cid
         inserted["customers"] += 1
 
     session.flush()
 
-    # 3. Products (insert only)
+    # 3. Products (insert only, collision-safe across shops)
+    product_id_map: dict[str, str] = {}
     for p in snapshot.get("products") or []:
-        pid = str(p["id"])
-        if session.get(ProductRow, pid) is not None:
+        raw_pid = str(p["id"])
+        if _get_owned(session, ProductRow, shop_id, raw_pid) is not None:
+            product_id_map[raw_pid] = raw_pid
+            skipped["products"] += 1
+            continue
+        pid = _shop_scoped_id(session, ProductRow, shop_id, raw_pid, "prod")
+        if _get_owned(session, ProductRow, shop_id, pid) is not None:
+            product_id_map[raw_pid] = pid
             skipped["products"] += 1
             continue
         session.add(
             ProductRow(
                 id=pid,
+                shop_id=shop_id,
                 name=str(p["name"]).strip(),
                 aliases=list(p.get("aliases") or []),
                 category=str(p.get("category") or "General"),
@@ -901,29 +1073,39 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
                 updated_at=now,
             )
         )
+        product_id_map[raw_pid] = pid
         inserted["products"] += 1
 
     session.flush()
 
-    # 4. Bills & Bill Items (skip existing ID or existing bill_number)
+    # 4. Bills & Bill Items (skip existing ID or existing bill_number WITHIN shop_id)
+    bill_id_map: dict[str, str] = {}
     for b in snapshot.get("bills") or []:
-        bid = str(b["id"])
+        raw_bid = str(b["id"])
         bnum = str(b["billNumber"])
         if (
-            session.get(BillRow, bid) is not None
-            or session.execute(select(BillRow).where(BillRow.bill_number == bnum)).scalar_one_or_none()
+            _get_owned(session, BillRow, shop_id, raw_bid) is not None
+            or session.execute(
+                select(BillRow).where(
+                    BillRow.shop_id == shop_id,
+                    BillRow.bill_number == bnum,
+                )
+            ).scalar_one_or_none()
             is not None
         ):
+            bill_id_map[raw_bid] = raw_bid
             skipped["bills"] += 1
             continue
+        bid = _shop_scoped_id(session, BillRow, shop_id, raw_bid, "bill")
         raw_cid = b.get("customerId")
         mapped_cid = customer_id_map.get(str(raw_cid)) if raw_cid else None
-        if mapped_cid and session.get(CustomerRow, mapped_cid) is None:
+        if mapped_cid and _get_owned(session, CustomerRow, shop_id, mapped_cid) is None:
             mapped_cid = None
 
         session.add(
             BillRow(
                 id=bid,
+                shop_id=shop_id,
                 bill_number=bnum,
                 customer_id=mapped_cid,
                 customer_name=str(b.get("customerName") or "Walk-in Customer"),
@@ -941,18 +1123,21 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
                 created_at=str(b.get("createdAt") or now),
             )
         )
+        bill_id_map[raw_bid] = bid
         inserted["bills"] += 1
 
         for idx, item in enumerate(b.get("items") or []):
             qty = float(item.get("quantity", 0))
             if qty <= 0:
                 continue
-            item_pid = str(item.get("productId") or "").strip() or None
-            if item_pid and session.get(ProductRow, item_pid) is None:
+            raw_item_pid = str(item.get("productId") or "").strip() or None
+            item_pid = product_id_map.get(raw_item_pid, raw_item_pid) if raw_item_pid else None
+            if item_pid and _get_owned(session, ProductRow, shop_id, item_pid) is None:
                 item_pid = None
             session.add(
                 BillItemRow(
                     id=f"{bid}-item-{idx + 1}",
+                    shop_id=shop_id,
                     bill_id=bid,
                     product_id=item_pid,
                     product_name=str(item.get("productName") or "Item"),
@@ -968,15 +1153,19 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
 
     session.flush()
 
-    # 5. Ledger Entries & linked Payments (insert only, skip if customer missing or ID exists)
+    # 5. Ledger Entries & linked Payments (insert only, strictly shop-scoped)
     for l in snapshot.get("ledger") or []:
-        lid = str(l["id"])
-        if session.get(LedgerEntryRow, lid) is not None:
+        raw_lid = str(l["id"])
+        if _get_owned(session, LedgerEntryRow, shop_id, raw_lid) is not None:
+            skipped["ledger"] += 1
+            continue
+        lid = _shop_scoped_id(session, LedgerEntryRow, shop_id, raw_lid, "led")
+        if _get_owned(session, LedgerEntryRow, shop_id, lid) is not None:
             skipped["ledger"] += 1
             continue
         raw_cid = str(l["customerId"])
         mapped_cid = customer_id_map.get(raw_cid, raw_cid)
-        if session.get(CustomerRow, mapped_cid) is None:
+        if _get_owned(session, CustomerRow, shop_id, mapped_cid) is None:
             skipped["ledger"] += 1
             continue
         amt = float(l.get("amount", 0))
@@ -988,11 +1177,14 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
             skipped["ledger"] += 1
             continue
         raw_bid = l.get("billId")
-        mapped_bid = str(raw_bid) if raw_bid and session.get(BillRow, str(raw_bid)) else None
+        mapped_bid = bill_id_map.get(str(raw_bid), str(raw_bid)) if raw_bid else None
+        if mapped_bid and _get_owned(session, BillRow, shop_id, mapped_bid) is None:
+            mapped_bid = None
 
         session.add(
             LedgerEntryRow(
                 id=lid,
+                shop_id=shop_id,
                 customer_id=mapped_cid,
                 entry_type=entry_type,
                 amount=amt,
@@ -1008,6 +1200,7 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
             session.add(
                 PaymentRow(
                     id=f"pay-{lid}",
+                    shop_id=shop_id,
                     ledger_entry_id=lid,
                     customer_id=mapped_cid,
                     bill_id=mapped_bid,
@@ -1024,19 +1217,21 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
 
     # 6. Offer Send Logs (insert only, enforce allowed statuses)
     for o in snapshot.get("offerSendLogs") or []:
-        oid = str(o["id"])
+        raw_oid = str(o["id"])
         status = str(o.get("status") or "")
-        if status not in ("prepared", "whatsapp_opened") or session.get(OfferSendLogRow, oid) is not None:
+        if status not in ("prepared", "whatsapp_opened") or _get_owned(session, OfferSendLogRow, shop_id, raw_oid) is not None:
             skipped["offerSendLogs"] += 1
             continue
+        oid = _shop_scoped_id(session, OfferSendLogRow, shop_id, raw_oid, "offerlog")
         raw_cid = o.get("customerId")
         mapped_cid = customer_id_map.get(str(raw_cid)) if raw_cid else None
-        if mapped_cid and session.get(CustomerRow, mapped_cid) is None:
+        if mapped_cid and _get_owned(session, CustomerRow, shop_id, mapped_cid) is None:
             mapped_cid = None
 
         session.add(
             OfferSendLogRow(
                 id=oid,
+                shop_id=shop_id,
                 offer_id=str(o["offerId"]),
                 offer_title=str(o["offerTitle"]),
                 customer_id=mapped_cid,
@@ -1053,13 +1248,15 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
 
     # 7. Saved Offers (insert only)
     for offer in snapshot.get("savedOffers") or []:
-        oid = str(offer.get("id") or "")
-        if not oid or session.get(OfferRow, oid) is not None:
+        raw_oid = str(offer.get("id") or "")
+        if not raw_oid or _get_owned(session, OfferRow, shop_id, raw_oid) is not None:
             skipped["offers"] += 1
             continue
+        oid = _shop_scoped_id(session, OfferRow, shop_id, raw_oid, "offer")
         session.add(
             OfferRow(
                 id=oid,
+                shop_id=shop_id,
                 title=str(offer.get("title") or "Smart Offer"),
                 type=str(offer.get("type") or "combo"),
                 items=list(offer.get("items") or []),
@@ -1093,5 +1290,5 @@ def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, An
     return {
         "inserted": inserted,
         "skipped": skipped,
-        "counts": get_table_counts(session),
+        "counts": get_table_counts(session, shop_id),
     }

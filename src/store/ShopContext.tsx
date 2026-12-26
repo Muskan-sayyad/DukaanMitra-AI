@@ -421,8 +421,19 @@ interface ShopContextValue {
 
 const ShopContext = createContext<ShopContextValue | null>(null);
 
-export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, dispatch] = useReducer(shopReducer, undefined, loadShopState);
+export const ShopProvider: React.FC<{
+  children: React.ReactNode;
+  shopScopeKey?: string | null;
+  shopNameHint?: string;
+  ownerEmailHint?: string | null;
+}> = ({ children, shopScopeKey, shopNameHint, ownerEmailHint }) => {
+  const [state, dispatch] = useReducer(shopReducer, undefined, () =>
+    loadShopState(shopScopeKey, {
+      emptyWhenMissing: Boolean(shopScopeKey),
+      shopName: shopNameHint,
+      ownerName: ownerEmailHint ? ownerEmailHint.split('@')[0] : undefined,
+    }),
+  );
   const isOnline = useOnlineStatus();
   const [aiHealth, setAiHealth] = useState<AiHealthStatus | null>(null);
   const [aiChecking, setAiChecking] = useState<boolean>(isOnline);
@@ -433,16 +444,30 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [dbLocalPendingCount, setDbLocalPendingCount] = useState<number>(0);
   const [dbPendingBreakdown, setDbPendingBreakdown] = useState<UnsyncedBreakdown | null>(null);
   const [dbLastSyncedAt, setDbLastSyncedAt] = useState<string | null>(null);
-  // Captured before the first saveShopState() effect so we know whether this browser
-  // already had real saved localStorage data vs. fresh default seed data.
-  const hadSavedLocalRef = useRef<boolean>(hasSavedLocalState());
+  // Captured before the first saveShopState() effect so we know whether this shop
+  // already had real saved localStorage data vs. fresh empty/seed state.
+  const hadSavedLocalRef = useRef<boolean>(hasSavedLocalState(shopScopeKey));
   const latestStateRef = useRef<ShopState>(state);
   const pendingDbWritesRef = useRef<PendingDbWrite[]>([]);
   const syncInFlightRef = useRef<boolean>(false);
   const lastDbSyncAtRef = useRef<number>(0);
   const flushingQueueRef = useRef<boolean>(false);
+  // Prevents in-flight refreshes or queued writes from committing after sign-out / shop switch.
+  const activeRef = useRef<boolean>(true);
 
   latestStateRef.current = state;
+
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+      // Drop any pending writes owned by the outgoing shop session so they can NEVER
+      // flush under a different shopkeeper's auth token.
+      pendingDbWritesRef.current = [];
+      syncInFlightRef.current = false;
+      flushingQueueRef.current = false;
+    };
+  }, []);
   const [lastAnnouncement, setLastAnnouncement] = useState<TtsAnnouncement | null>(null);
   // Session-only payment alerts: never persisted or replayed on page refresh.
   const [paymentNotifications, setPaymentNotifications] = useState<PaymentAlert[]>([]);
@@ -493,8 +518,8 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const voiceFeedbackEnabled = state.settings.voiceFeedbackEnabled ?? true;
 
   useEffect(() => {
-    saveShopState(state);
-  }, [state]);
+    saveShopState(state, shopScopeKey);
+  }, [shopScopeKey, state]);
 
   useEffect(() => {
     if (!voiceFeedbackEnabled) {
@@ -590,6 +615,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const hydrateFromDbResponse = useCallback(
     (remote: Awaited<ReturnType<typeof fetchDbState>>) => {
+      if (!activeRef.current) return;
       const currentLocal = latestStateRef.current;
       if (!remote.hasData) {
         setDbNeedsMigration(true);
@@ -615,7 +641,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
           remote,
         );
         if (breakdown.total > 0) {
-          saveLocalBackupIfAbsent(currentLocal);
+          saveLocalBackupIfAbsent(currentLocal, shopScopeKey);
           setDbNeedsMigration(true);
           setDbLocalPendingCount(breakdown.total);
           setDbPendingBreakdown(breakdown);
@@ -650,11 +676,11 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
       });
     },
-    [],
+    [shopScopeKey],
   );
 
   const flushQueuedDbWrites = useCallback(async () => {
-    if (flushingQueueRef.current || !isBrowserOnline()) return;
+    if (!activeRef.current || flushingQueueRef.current || !isBrowserOnline()) return;
     if (pendingDbWritesRef.current.length === 0) return;
 
     flushingQueueRef.current = true;
@@ -662,6 +688,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     pendingDbWritesRef.current = [];
     try {
       const result = await flushPendingWrites(toFlush);
+      if (!activeRef.current) return;
       if (result.failed.length > 0) {
         pendingDbWritesRef.current = [...result.failed, ...pendingDbWritesRef.current];
         setDbSyncError(result.lastError || 'Some local changes could not sync yet.');
@@ -670,9 +697,12 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       if (result.flushed > 0) {
         const remote = await fetchDbState();
-        hydrateFromDbResponse(remote);
+        if (activeRef.current) {
+          hydrateFromDbResponse(remote);
+        }
       }
     } catch (err) {
+      if (!activeRef.current) return;
       pendingDbWritesRef.current = [...toFlush, ...pendingDbWritesRef.current];
       setDbSyncError(err instanceof Error ? err.message : 'Could not flush queued database writes.');
     } finally {
@@ -781,7 +811,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setDbSyncing(true);
     setDbSyncError('');
     try {
-      saveLocalBackupIfAbsent(latestStateRef.current);
+      saveLocalBackupIfAbsent(latestStateRef.current, shopScopeKey);
       const result = await migrateLocalSnapshot(latestStateRef.current);
       const remote = await fetchDbState();
       hydrateFromDbResponse(remote);
@@ -1124,7 +1154,10 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setDbNeedsMigration(true);
       }
     },
-    resetDemo: () => dispatch({ type: 'RESET_DEMO' }),
+    resetDemo: () => {
+      clearShopState(shopScopeKey);
+      dispatch({ type: 'RESET_DEMO' });
+    },
   };
 
   return <ShopContext.Provider value={value}>{children}</ShopContext.Provider>;

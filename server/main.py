@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -41,10 +41,12 @@ try:
     import db as db_mod
     import repository as repo_mod
     import routes_data
+    from auth import AuthUser, get_current_shop, require_auth_claims
 except ImportError:
     from server import db as db_mod  # type: ignore[no-redef]
     from server import repository as repo_mod  # type: ignore[no-redef]
     from server import routes_data  # type: ignore[no-redef]
+    from server.auth import AuthUser, get_current_shop, require_auth_claims  # type: ignore[no-redef]
 
 
 @asynccontextmanager
@@ -723,8 +725,21 @@ def validate_ai_customer_match(
     return "", clean_spoken
 
 
+@app.get("/api/auth/me")
+def auth_me(current_shop: AuthUser = Depends(get_current_shop)) -> dict[str, Any]:
+    return {
+        "userId": current_shop.user_id,
+        "email": current_shop.email,
+        "shopId": current_shop.shop_id,
+        "shopName": current_shop.shop_name,
+    }
+
+
 @app.post("/api/ai/parse-bill")
-async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
+async def parse_bill(
+    req: ParseBillRequest,
+    _claims: dict[str, Any] = Depends(require_auth_claims),
+) -> dict[str, Any]:
     catalog_summary = [
         {
             "id": p.id,
@@ -871,7 +886,10 @@ async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
 
 
 @app.post("/api/ai/suggest-offers")
-async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
+async def suggest_offers(
+    req: SuggestOffersRequest,
+    _claims: dict[str, Any] = Depends(require_auth_claims),
+) -> dict[str, Any]:
     if not req.products:
         raise HTTPException(status_code=400, detail={"message": "Add products to inventory first."})
 
@@ -1020,7 +1038,10 @@ async def suggest_offers(req: SuggestOffersRequest) -> dict[str, Any]:
 
 
 @app.post("/api/ai/ask")
-async def ask_shop(req: AskShopRequest) -> dict[str, Any]:
+async def ask_shop(
+    req: AskShopRequest,
+    _claims: dict[str, Any] = Depends(require_auth_claims),
+) -> dict[str, Any]:
     # Exclude a trailing duplicate of the current question if a client included it in history.
     prior_history = list(req.history)
     if (
@@ -1099,7 +1120,10 @@ async def ask_shop(req: AskShopRequest) -> dict[str, Any]:
 
 
 @app.post("/api/ai/reminder")
-async def generate_reminder(req: ReminderRequest) -> dict[str, Any]:
+async def generate_reminder(
+    req: ReminderRequest,
+    _claims: dict[str, Any] = Depends(require_auth_claims),
+) -> dict[str, Any]:
     system_instruction = (
         "You write respectful, culturally appropriate WhatsApp payment reminder messages "
         "for small Indian neighborhood kirana shops. Keep it short (3-5 lines), warm, clear about "
@@ -1298,7 +1322,10 @@ async def tts_status() -> dict[str, Any]:
 
 
 @app.post("/api/tts/telugu")
-async def telugu_tts(req: TeluguTtsRequest) -> Response:
+async def telugu_tts(
+    req: TeluguTtsRequest,
+    _claims: dict[str, Any] = Depends(require_auth_claims),
+) -> Response:
     cleaned_text = req.text.strip()
     if not cleaned_text:
         raise HTTPException(

@@ -1,4 +1,5 @@
 import { buildApiUrl } from '../config/api';
+import { buildAuthHeaders } from '../lib/supabase';
 import type {
   Bill,
   BillItem,
@@ -41,12 +42,10 @@ async function dbRequest<T>(path: string, options?: RequestInit): Promise<T> {
 
   let response: Response;
   try {
+    const headers = await buildAuthHeaders(options?.headers);
     response = await fetch(buildApiUrl(path), {
       ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options?.headers ?? {}),
-      },
+      headers,
     });
   } catch {
     throw new ApiError(

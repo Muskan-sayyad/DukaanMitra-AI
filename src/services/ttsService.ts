@@ -1,4 +1,5 @@
 import { buildApiUrl } from '../config/api';
+import { buildAuthHeaders } from '../lib/supabase';
 import type { LangCode, VoiceLangCode } from '../types/domain';
 import { isBrowserOnline } from '../utils/connectivity';
 
@@ -365,9 +366,10 @@ async function playTeluguSarvamFallback(
 
   let response: Response;
   try {
+    const headers = await buildAuthHeaders();
     response = await fetch(buildApiUrl('/api/tts/telugu'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ text: trimmed }),
       signal: controller.signal,
     });

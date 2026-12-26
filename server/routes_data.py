@@ -1,10 +1,11 @@
-"""FastAPI router for Supabase PostgreSQL persistence (/api/db/*).
+"""FastAPI router for multi-shop isolated Supabase PostgreSQL persistence (/api/db/*).
 
 Security & reliability:
+- Every data route requires a verified Supabase Auth Bearer JWT via `get_current_shop`.
+- `shop_id` is NEVER accepted from request bodies, query params, or headers.
+- `/api/db/status` stays public (health check only — exposes zero credentials or tenant data).
 - Never exposes DATABASE_URL or database credentials.
-- Returns 503 DB_NOT_CONFIGURED when DATABASE_URL is absent, or 503 DB_UNAVAILABLE
-  on connectivity issues — never crashing Gemini or Sarvam endpoints.
-- /api/db/migrate is strictly INSERT-ONLY (never overwrites or deletes existing rows).
+- /api/db/migrate is strictly INSERT-ONLY within the authenticated shop.
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ from sqlalchemy.orm import Session
 try:
     import db as db_mod
     import repository as repo
+    from auth import AuthUser, get_current_shop
 except ImportError:
     from server import db as db_mod  # type: ignore[no-redef]
     from server import repository as repo  # type: ignore[no-redef]
+    from server.auth import AuthUser, get_current_shop  # type: ignore[no-redef]
 
 router = APIRouter(prefix="/api/db", tags=["database"])
 
@@ -68,7 +71,7 @@ def _db_session():
         session.close()
 
 
-# ---------- Pydantic Schemas ----------
+# ---------- Pydantic Schemas (never accept shop_id from clients) ----------
 
 
 class SettingsPatchSchema(BaseModel):
@@ -185,43 +188,53 @@ def db_status() -> dict[str, Any]:
 
 
 @router.get("/state")
-def get_state(session: Session = Depends(_db_session)) -> dict[str, Any]:
-    return repo.get_full_state(session)
+def get_state(
+    current_shop: AuthUser = Depends(get_current_shop),
+    session: Session = Depends(_db_session),
+) -> dict[str, Any]:
+    return repo.get_full_state(session, current_shop.shop_id)
 
 
 @router.put("/settings")
 def put_settings(
     req: SettingsPatchSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    return repo.update_settings(session, req.model_dump(exclude_none=True))
+    return repo.update_settings(session, current_shop.shop_id, req.model_dump(exclude_none=True))
 
 
 @router.post("/products")
 def create_product(
     req: ProductSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    return repo.upsert_product(session, req.model_dump())
+    return repo.upsert_product(session, current_shop.shop_id, req.model_dump(), is_update=False)
 
 
 @router.put("/products/{product_id}")
 def update_product(
     product_id: str,
     req: ProductSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     data = req.model_dump()
     data["id"] = product_id
-    return repo.upsert_product(session, data)
+    try:
+        return repo.upsert_product(session, current_shop.shop_id, data, is_update=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"message": str(exc)}) from exc
 
 
 @router.delete("/products/{product_id}")
 def remove_product(
     product_id: str,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    deleted = repo.delete_product(session, product_id)
+    deleted = repo.delete_product(session, current_shop.shop_id, product_id)
     if not deleted:
         raise HTTPException(status_code=404, detail={"message": "Product not found."})
     return {"deleted": True, "id": product_id}
@@ -230,10 +243,11 @@ def remove_product(
 @router.post("/customers")
 def create_customer(
     req: CustomerSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     try:
-        customer, created = repo.create_customer(session, req.model_dump())
+        customer, created = repo.create_customer(session, current_shop.shop_id, req.model_dump())
         return {"customer": customer, "created": created}
     except IntegrityError as exc:
         session.rollback()
@@ -247,10 +261,11 @@ def create_customer(
 def update_customer(
     customer_id: str,
     req: CustomerSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     try:
-        return repo.update_customer(session, customer_id, req.model_dump())
+        return repo.update_customer(session, current_shop.shop_id, customer_id, req.model_dump())
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"message": str(exc)}) from exc
     except (ValueError, IntegrityError) as exc:
@@ -264,9 +279,10 @@ def update_customer(
 @router.delete("/customers/{customer_id}")
 def remove_customer(
     customer_id: str,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    deleted = repo.delete_customer(session, customer_id)
+    deleted = repo.delete_customer(session, current_shop.shop_id, customer_id)
     if not deleted:
         raise HTTPException(status_code=404, detail={"message": "Customer not found."})
     return {"deleted": True, "id": customer_id}
@@ -275,10 +291,11 @@ def remove_customer(
 @router.post("/bills")
 def create_bill(
     req: CreateBillSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     try:
-        return repo.create_bill_atomic(session, req.model_dump())
+        return repo.create_bill_atomic(session, current_shop.shop_id, req.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"message": str(exc)}) from exc
 
@@ -286,10 +303,11 @@ def create_bill(
 @router.post("/ledger")
 def record_ledger(
     req: LedgerEntrySchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     try:
-        return repo.record_ledger_entry_atomic(session, req.model_dump())
+        return repo.record_ledger_entry_atomic(session, current_shop.shop_id, req.model_dump())
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"message": str(exc)}) from exc
     except ValueError as exc:
@@ -299,9 +317,10 @@ def record_ledger(
 @router.post("/offers")
 def save_generated_offers(
     req: SaveOffersSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    saved = repo.save_offers(session, req.offers, req.language)
+    saved = repo.save_offers(session, current_shop.shop_id, req.offers, req.language)
     return {"offers": saved}
 
 
@@ -309,9 +328,10 @@ def save_generated_offers(
 def review_offer(
     offer_id: str,
     req: OfferReviewSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    updated = repo.set_offer_reviewed(session, offer_id, req.reviewed)
+    updated = repo.set_offer_reviewed(session, current_shop.shop_id, offer_id, req.reviewed)
     if updated is None:
         raise HTTPException(status_code=404, detail={"message": "Offer not found."})
     return updated
@@ -321,12 +341,15 @@ def review_offer(
 def upsert_offer_log(
     log_id: str,
     req: OfferSendLogSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
     data = req.model_dump()
     data["id"] = log_id
     try:
-        return repo.upsert_offer_send_log(session, data)
+        return repo.upsert_offer_send_log(session, current_shop.shop_id, data)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"message": str(exc)}) from exc
 
@@ -334,6 +357,7 @@ def upsert_offer_log(
 @router.post("/migrate")
 def migrate_local_data(
     req: MigrateSnapshotSchema,
+    current_shop: AuthUser = Depends(get_current_shop),
     session: Session = Depends(_db_session),
 ) -> dict[str, Any]:
-    return repo.migrate_snapshot(session, req.model_dump())
+    return repo.migrate_snapshot(session, current_shop.shop_id, req.model_dump())

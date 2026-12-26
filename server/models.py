@@ -1,15 +1,16 @@
-"""SQLAlchemy 2.0 ORM models for DukaanMitra AI (9 normalized tables).
+"""SQLAlchemy 2.0 ORM models for DukaanMitra AI (10 multi-shop isolated tables).
 
 Tables:
-1. shop_settings     - single-row shop profile & nextBillNumber
-2. customers         - customer profiles (partial unique index on non-empty 10-digit phone)
-3. products          - inventory items with JSON aliases & margins
-4. bills             - bill headers (linked softly via ON DELETE SET NULL)
-5. bill_items        - bill line items (snapshot of price/cost/profit at sale time)
-6. ledger_entries    - SINGLE SOURCE OF TRUTH for customer balances (credit / payment)
-7. payments          - 1-to-1 receipt audit metadata linked to payment ledger_entries
-8. offers            - persisted AI/smart promotional offers & review status
-9. offer_send_logs   - WhatsApp offer tracking strictly limited to prepared | whatsapp_opened
+0. shops             - shop account owned by a single Supabase Auth user (owner_user_id UNIQUE)
+1. shop_settings     - one row per shop (UNIQUE shop_id) & shop-scoped nextBillNumber
+2. customers         - customer profiles (partial unique index on (shop_id, phone) when phone <> '')
+3. products          - inventory items scoped to shop_id
+4. bills             - bill headers with UNIQUE (shop_id, bill_number)
+5. bill_items        - bill line items scoped to shop_id
+6. ledger_entries    - SINGLE SOURCE OF TRUTH for customer balances (credit / payment), scoped to shop_id
+7. payments          - 1-to-1 receipt audit metadata linked to payment ledger_entries, scoped to shop_id
+8. offers            - persisted AI/smart promotional offers & review status, scoped to shop_id
+9. offer_send_logs   - WhatsApp offer tracking strictly limited to prepared | whatsapp_opened, scoped to shop_id
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -34,14 +36,27 @@ except ImportError:
     from server.db import Base  # type: ignore[no-redef]
 
 
+class ShopRow(Base):
+    __tablename__ = "shops"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    shop_name: Mapped[str] = mapped_column(String(200), nullable=False, default="My Kirana Shop")
+    created_at: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class ShopSettingsRow(Base):
     __tablename__ = "shop_settings"
     __table_args__ = (
-        CheckConstraint("id = 'default'", name="ck_shop_settings_singleton"),
+        UniqueConstraint("shop_id", name="uq_shop_settings_shop_id"),
         CheckConstraint("next_bill_number >= 1", name="ck_shop_settings_bill_seq"),
     )
 
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     shop_name: Mapped[str] = mapped_column(String(200), nullable=False)
     owner_name: Mapped[str] = mapped_column(String(160), nullable=False)
     phone: Mapped[str] = mapped_column(String(32), nullable=False, default="")
@@ -58,7 +73,8 @@ class CustomerRow(Base):
     __tablename__ = "customers"
     __table_args__ = (
         Index(
-            "uq_customers_nonempty_phone",
+            "uq_customers_shop_nonempty_phone",
+            "shop_id",
             "phone",
             unique=True,
             postgresql_where=text("phone <> ''"),
@@ -67,7 +83,10 @@ class CustomerRow(Base):
         CheckConstraint("credit_limit >= 0", name="ck_customers_credit_limit"),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False, default="")
     preferred_language: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
@@ -86,7 +105,10 @@ class ProductRow(Base):
         CheckConstraint("stock >= 0", name="ck_products_stock_nonneg"),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     aliases: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     category: Mapped[str] = mapped_column(String(120), nullable=False, default="General")
@@ -102,15 +124,19 @@ class ProductRow(Base):
 class BillRow(Base):
     __tablename__ = "bills"
     __table_args__ = (
+        UniqueConstraint("shop_id", "bill_number", name="uq_bills_shop_bill_number"),
         CheckConstraint("total >= 0", name="ck_bills_total_nonneg"),
         CheckConstraint("amount_paid >= 0", name="ck_bills_paid_nonneg"),
         CheckConstraint("credit_amount >= 0", name="ck_bills_credit_nonneg"),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
-    bill_number: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    bill_number: Mapped[str] = mapped_column(String(64), nullable=False)
     customer_id: Mapped[str | None] = mapped_column(
-        String(120), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
+        String(160), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
     )
     customer_name: Mapped[str] = mapped_column(String(200), nullable=False)
     discount: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -137,12 +163,15 @@ class BillItemRow(Base):
         CheckConstraint("quantity > 0", name="ck_bill_items_qty_pos"),
     )
 
-    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     bill_id: Mapped[str] = mapped_column(
-        String(120), ForeignKey("bills.id", ondelete="CASCADE"), nullable=False, index=True
+        String(160), ForeignKey("bills.id", ondelete="CASCADE"), nullable=False, index=True
     )
     product_id: Mapped[str | None] = mapped_column(
-        String(120), ForeignKey("products.id", ondelete="SET NULL"), nullable=True
+        String(160), ForeignKey("products.id", ondelete="SET NULL"), nullable=True
     )
     product_name: Mapped[str] = mapped_column(String(200), nullable=False)
     unit: Mapped[str] = mapped_column(String(32), nullable=False, default="piece")
@@ -162,15 +191,18 @@ class LedgerEntryRow(Base):
         CheckConstraint("amount > 0", name="ck_ledger_amount_pos"),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     customer_id: Mapped[str] = mapped_column(
-        String(120), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True
+        String(160), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True
     )
     entry_type: Mapped[str] = mapped_column(String(16), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     payment_mode: Mapped[str | None] = mapped_column(String(24), nullable=True)
     bill_id: Mapped[str | None] = mapped_column(
-        String(120), ForeignKey("bills.id", ondelete="SET NULL"), nullable=True
+        String(160), ForeignKey("bills.id", ondelete="SET NULL"), nullable=True
     )
     note: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -188,15 +220,18 @@ class PaymentRow(Base):
         ),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     ledger_entry_id: Mapped[str] = mapped_column(
-        String(120), ForeignKey("ledger_entries.id", ondelete="CASCADE"), nullable=False, unique=True
+        String(160), ForeignKey("ledger_entries.id", ondelete="CASCADE"), nullable=False, unique=True
     )
     customer_id: Mapped[str] = mapped_column(
-        String(120), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True
+        String(160), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True
     )
     bill_id: Mapped[str | None] = mapped_column(
-        String(120), ForeignKey("bills.id", ondelete="SET NULL"), nullable=True
+        String(160), ForeignKey("bills.id", ondelete="SET NULL"), nullable=True
     )
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     payment_mode: Mapped[str | None] = mapped_column(String(24), nullable=True)
@@ -212,7 +247,10 @@ class OfferRow(Base):
 
     __tablename__ = "offers"
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     type: Mapped[str] = mapped_column(String(48), nullable=False, default="combo")
     items: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
@@ -251,11 +289,14 @@ class OfferSendLogRow(Base):
         ),
     )
 
-    id: Mapped[str] = mapped_column(String(120), primary_key=True)
-    offer_id: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    offer_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
     offer_title: Mapped[str] = mapped_column(String(240), nullable=False)
     customer_id: Mapped[str | None] = mapped_column(
-        String(120), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
+        String(160), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
     )
     customer_name: Mapped[str] = mapped_column(String(200), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False, default="")

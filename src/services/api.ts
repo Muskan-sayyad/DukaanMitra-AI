@@ -11,6 +11,7 @@ import type {
   SuggestOffersResponse,
 } from '../types/domain';
 import { buildApiUrl } from '../config/api';
+import { buildAuthHeaders } from '../lib/supabase';
 import { buildShopContextForAI, getCustomerBalance } from '../store/calculations';
 import { isBrowserOnline, OFFLINE_AI_MESSAGE } from '../utils/connectivity';
 import {
@@ -38,12 +39,10 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 
   let response: Response;
   try {
+    const headers = await buildAuthHeaders(options?.headers);
     response = await fetch(buildApiUrl(url), {
       ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options?.headers ?? {}),
-      },
+      headers,
     });
   } catch {
     throw new ApiError(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
+from auth import require_auth_claims
 from main import (
     ChatTurn,
     CustomerOfferSummaryInput,
@@ -17,6 +19,23 @@ from main import (
 )
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _mock_authenticated_ai_requests(request: pytest.FixtureRequest):
+    """Existing AI/TTS tests run as an authenticated user unless marked no_auth."""
+    if "no_auth" in request.keywords:
+        yield
+        return
+    app.dependency_overrides[require_auth_claims] = lambda: {
+        "sub": "test-user-main",
+        "email": "shopkeeper@example.com",
+        "aud": "authenticated",
+    }
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(require_auth_claims, None)
 
 
 def test_extract_json_plain_and_fenced():

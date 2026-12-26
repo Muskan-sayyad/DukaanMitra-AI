@@ -5,20 +5,57 @@ import type { ShopSettings, ShopState } from '../types/domain';
 const STORAGE_KEY = 'dukaanmitra_ai_state_v1';
 const BACKUP_KEY = 'dukaanmitra_ai_local_backup_v1';
 
-export function hasSavedLocalState(): boolean {
+export function getShopStorageKey(scopeKey?: string | null): string {
+  const clean = scopeKey?.trim();
+  return clean ? `${STORAGE_KEY}:${clean}` : STORAGE_KEY;
+}
+
+export function getShopBackupKey(scopeKey?: string | null): string {
+  const clean = scopeKey?.trim();
+  return clean ? `${BACKUP_KEY}:${clean}` : BACKUP_KEY;
+}
+
+/** Empty initial state for brand-new shop accounts (never leaks demo or another shop's records). */
+export function createEmptyShopState(shopName = 'My Kirana Shop', ownerName = 'Shopkeeper'): ShopState {
+  return {
+    settings: {
+      shopName: shopName.trim() || 'My Kirana Shop',
+      ownerName: ownerName.trim() || 'Shopkeeper',
+      phone: '',
+      address: '',
+      upiId: '',
+      defaultLanguage: 'en',
+      voiceLanguage: 'en-IN',
+      voiceFeedbackEnabled: true,
+    },
+    products: [],
+    customers: [],
+    bills: [],
+    ledger: [],
+    nextBillNumber: 1001,
+    offerSendLogs: [],
+    savedOffers: [],
+  };
+}
+
+export function hasSavedLocalState(scopeKey?: string | null): boolean {
   try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY) !== null;
+    return (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(getShopStorageKey(scopeKey)) !== null
+    );
   } catch {
     return false;
   }
 }
 
 /** Saves a one-time safety backup of existing local data without modifying STORAGE_KEY. */
-export function saveLocalBackupIfAbsent(state: ShopState): void {
+export function saveLocalBackupIfAbsent(state: ShopState, scopeKey?: string | null): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    if (localStorage.getItem(BACKUP_KEY) !== null) return;
-    localStorage.setItem(BACKUP_KEY, JSON.stringify(state));
+    const backupKey = getShopBackupKey(scopeKey);
+    if (localStorage.getItem(backupKey) !== null) return;
+    localStorage.setItem(backupKey, JSON.stringify(state));
   } catch {
     // Ignore storage quota errors gracefully in constrained browsers.
   }
@@ -215,10 +252,17 @@ export function mergeRemoteWithUnsyncedLocal(
   return { state: mergedState, breakdown };
 }
 
-export function loadShopState(): ShopState {
+export function loadShopState(
+  scopeKey?: string | null,
+  options?: { emptyWhenMissing?: boolean; shopName?: string; ownerName?: string },
+): ShopState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createSeedState();
+    const raw = localStorage.getItem(getShopStorageKey(scopeKey));
+    if (!raw) {
+      return options?.emptyWhenMissing
+        ? createEmptyShopState(options.shopName, options.ownerName)
+        : createSeedState();
+    }
     const parsed = JSON.parse(raw) as Partial<ShopState>;
     if (
       !parsed ||
@@ -228,7 +272,9 @@ export function loadShopState(): ShopState {
       !Array.isArray(parsed.ledger) ||
       !parsed.settings
     ) {
-      return createSeedState();
+      return options?.emptyWhenMissing
+        ? createEmptyShopState(options.shopName, options.ownerName)
+        : createSeedState();
     }
     return {
       settings: parsed.settings,
@@ -241,21 +287,23 @@ export function loadShopState(): ShopState {
       savedOffers: Array.isArray(parsed.savedOffers) ? parsed.savedOffers : [],
     };
   } catch {
-    return createSeedState();
+    return options?.emptyWhenMissing
+      ? createEmptyShopState(options.shopName, options.ownerName)
+      : createSeedState();
   }
 }
 
-export function saveShopState(state: ShopState): void {
+export function saveShopState(state: ShopState, scopeKey?: string | null): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(getShopStorageKey(scopeKey), JSON.stringify(state));
   } catch {
     // Ignore storage quota errors gracefully in constrained browsers.
   }
 }
 
-export function clearShopState(): void {
+export function clearShopState(scopeKey?: string | null): void {
   try {
-    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(getShopStorageKey(scopeKey));
   } catch {
     // Ignore storage errors.
   }

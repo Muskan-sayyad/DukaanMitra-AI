@@ -3,6 +3,7 @@ import {
   BellRing,
   Bot,
   LayoutDashboard,
+  LogOut,
   Menu,
   Mic,
   Package,
@@ -15,6 +16,7 @@ import {
   AlertTriangle,
   X,
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { LANG_META, TRANSLATIONS } from '../data/translations';
 import { useShop } from '../store/ShopContext';
 import type { AppPage, LangCode } from '../types/domain';
@@ -29,6 +31,7 @@ interface LayoutProps {
 }
 
 export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, children }) => {
+  const { user, signOut } = useAuth();
   const {
     state,
     lang,
@@ -153,6 +156,22 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
               </button>
             ))}
           </div>
+
+          {user && (
+            <div className="mt-3 border-t border-[#efede6] pt-3">
+              <div className="mb-1.5 truncate text-[11px] font-medium text-[#5a6761]" title={user.email ?? ''}>
+                {user.email}
+              </div>
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-3 py-2 text-xs font-bold text-[#394540] transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 

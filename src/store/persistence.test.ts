@@ -2,11 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSeedState } from '../data/seedData';
 import {
   countUnsyncedNonSeedRecords,
+  createEmptyShopState,
   formatUnsyncedBreakdown,
+  getShopBackupKey,
+  getShopStorageKey,
   getUnsyncedNonSeedBreakdown,
   hasSavedLocalState,
+  loadShopState,
   mergeRemoteWithUnsyncedLocal,
   saveLocalBackupIfAbsent,
+  saveShopState,
 } from './persistence';
 
 function createMockStorage(): Storage {
@@ -293,5 +298,39 @@ describe('persistence migration safeguards & cross-browser merge', () => {
     saveLocalBackupIfAbsent(modified);
     expect(mockStorage.getItem('dukaanmitra_ai_local_backup_v1')).toBe(originalPayload);
     expect(mockStorage.getItem('dukaanmitra_ai_state_v1')).toBe(originalPayload);
+  });
+
+  it('isolates localStorage and backup keys strictly per shop_id', () => {
+    const mockStorage = createMockStorage();
+    vi.stubGlobal('localStorage', mockStorage);
+
+    expect(getShopStorageKey('shop-a')).toBe('dukaanmitra_ai_state_v1:shop-a');
+    expect(getShopBackupKey('shop-b')).toBe('dukaanmitra_ai_local_backup_v1:shop-b');
+
+    const shopAState = createEmptyShopState('Shop A Kirana', 'Owner A');
+    shopAState.customers.push({
+      id: 'cust-a-1',
+      name: 'Customer Alpha',
+      phone: '9848011111',
+      preferredLanguage: 'te',
+      creditLimit: 3000,
+      createdAt: '2026-12-27T00:00:00Z',
+    });
+    saveShopState(shopAState, 'shop-a');
+
+    // Shop B starts completely empty and cannot see Shop A's cached customer!
+    const loadedB = loadShopState('shop-b', {
+      emptyWhenMissing: true,
+      shopName: 'Shop B Mart',
+      ownerName: 'Owner B',
+    });
+    expect(loadedB.customers).toEqual([]);
+    expect(loadedB.products).toEqual([]);
+    expect(loadedB.settings.shopName).toBe('Shop B Mart');
+
+    // Shop A's cache remains intact.
+    const loadedA = loadShopState('shop-a', { emptyWhenMissing: true });
+    expect(loadedA.customers).toHaveLength(1);
+    expect(loadedA.customers[0].name).toBe('Customer Alpha');
   });
 });
