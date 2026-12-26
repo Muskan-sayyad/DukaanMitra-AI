@@ -370,3 +370,65 @@ def test_insert_only_migration_is_idempotent_and_never_overwrites(temp_db):
 
     state = client.get("/api/db/state").json()
     assert state["customers"][0]["name"] == "Raju"
+
+
+def test_normalize_database_url_strips_quotes_and_non_libpq_params():
+    raw = '"postgresql://postgres.proj:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=1"'
+    normalized = db_mod.normalize_database_url(raw)
+    assert normalized == (
+        "postgresql+psycopg://postgres.proj:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require"
+    )
+
+
+def test_safe_connection_summary_warns_without_exposing_credentials():
+    direct_url = "postgresql://postgres:TopSecretPw123@db.abcdef.supabase.co:5432/postgres"
+    summary = db_mod.get_safe_connection_summary(direct_url)
+    assert summary["isDirectSupabaseHost"] is True
+    assert summary["usernameFormat"] == "plain"
+    assert "TopSecretPw123" not in str(summary)
+    assert any("IPv6" in w for w in summary["warnings"])
+
+    plain_pooler = "postgresql://postgres:TopSecretPw123@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?pgbouncer=true"
+    pooler_summary = db_mod.get_safe_connection_summary(plain_pooler)
+    assert pooler_summary["isPooler"] is True
+    assert pooler_summary["prepareThresholdDisabled"] is True
+    assert pooler_summary["strippedParams"] == ["pgbouncer"]
+    assert "TopSecretPw123" not in str(pooler_summary)
+    assert any("postgres.<project-ref>" in w for w in pooler_summary["warnings"])
+
+
+def test_sanitize_db_error_and_status_redact_secrets(monkeypatch: pytest.MonkeyPatch):
+    fake_url = "postgresql://postgres.proj:SuperSecret%40Pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    exc = RuntimeError(f"Connection failed for {fake_url} with password=SuperSecret@Pass")
+    sanitized = db_mod.sanitize_db_error(exc, fake_url)
+    assert "SuperSecret" not in sanitized
+    assert fake_url not in sanitized
+
+    db_mod.reset_engine_cache()
+    monkeypatch.setenv("DATABASE_URL", fake_url)
+
+    def _boom(_url: str):
+        raise RuntimeError(f"could not connect using {fake_url}")
+
+    monkeypatch.setattr(db_mod, "configure_engine_for_url", _boom)
+    res = client.get("/api/db/status")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["configured"] is True
+    assert body["connected"] is False
+    assert body["errorType"] == "RuntimeError"
+    assert "SuperSecret" not in str(body)
+    assert body["connection"]["host"] == "aws-0-ap-south-1.pooler.supabase.com"
+    assert body["connection"]["usernameFormat"] == "pooler_qualified"
+    db_mod.reset_engine_cache()
+
+    # Unencoded '@' inside password must also be completely redacted
+    at_pw_url = "postgresql://postgres.proj:mySecret@PassPart@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    at_exc = RuntimeError('could not translate host name "PassPart@aws-0-ap-south-1.pooler.supabase.com"')
+    at_sanitized = db_mod.sanitize_db_error(at_exc, at_pw_url)
+    assert "PassPart" not in at_sanitized
+    assert "mySecret" not in at_sanitized
+    at_summary = db_mod.get_safe_connection_summary(at_pw_url)
+    assert "PassPart" not in str(at_summary)
+    assert any("unencoded '@'" in w for w in at_summary["warnings"])
+

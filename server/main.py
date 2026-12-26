@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 from collections import OrderedDict
@@ -50,8 +51,12 @@ async def lifespan(_app: FastAPI):
     # Never fail startup so Gemini/Sarvam routes stay healthy even if DB is temporarily unreachable.
     try:
         db_mod.init_db()
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("dukaanmitra.db").error(
+            "Startup DB initialization failed [%s]: %s",
+            type(exc).__name__,
+            db_mod.sanitize_db_error(exc),
+        )
     yield
 
 
