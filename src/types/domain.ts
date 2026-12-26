@@ -105,6 +105,21 @@ export interface ShopState {
   nextBillNumber: number;
   /** Optional for backward compatibility with older localStorage backups */
   offerSendLogs?: OfferSendLog[];
+  /** Optional persisted AI smart offers (stored in Supabase 'offers' table) */
+  savedOffers?: SmartOffer[];
+}
+
+export interface DbStatus {
+  provider: string;
+  configured: boolean;
+  connected: boolean;
+  message: string;
+}
+
+export interface DbMigrateResult {
+  inserted: Record<string, number>;
+  skipped: Record<string, number>;
+  counts: Record<string, number>;
 }
 
 /* ---------- AI API Response Types ---------- */
@@ -210,6 +225,9 @@ export interface SmartOffer {
   stockAvailable?: boolean;
   maxBundlesInStock?: number;
   safetyNotes?: string[];
+  language?: LangCode;
+  reviewed?: boolean;
+  createdAt?: string;
 }
 
 export interface SuggestOffersResponse {

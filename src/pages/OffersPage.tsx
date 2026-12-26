@@ -42,14 +42,35 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export const OffersPage: React.FC = () => {
-  const { state, lang, isOnline, announceSuccessAsync, voiceFeedbackEnabled } = useShop();
+  const {
+    state,
+    lang,
+    isOnline,
+    announceSuccessAsync,
+    voiceFeedbackEnabled,
+    saveGeneratedOffers,
+    setOfferReviewed,
+  } = useShop();
   const [offerLang, setOfferLang] = useState<LangCode>(lang);
-  const [result, setResult] = useState<SuggestOffersResponse | null>(null);
+  const [result, setResult] = useState<SuggestOffersResponse | null>(() => {
+    const saved = state.savedOffers ?? [];
+    if (saved.length === 0) return null;
+    return {
+      strategySummary: 'Loaded saved smart offers from your shop history.',
+      offers: saved,
+    };
+  });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
-  const [reviewedIds, setReviewedIds] = useState<Record<string, boolean>>({});
+  const [reviewedIds, setReviewedIds] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const o of state.savedOffers ?? []) {
+      if (o.reviewed) initial[o.id] = true;
+    }
+    return initial;
+  });
   const [sendModalOffer, setSendModalOffer] = useState<SmartOffer | null>(null);
   const sendLogs = state.offerSendLogs ?? [];
 
@@ -105,6 +126,7 @@ export const OffersPage: React.FC = () => {
       setResult(data);
       setReviewedIds({});
       if (data.offers.length > 0) {
+        void saveGeneratedOffers(data.offers, offerLang);
         const msg =
           offerLang === 'hi'
             ? `${data.offers.length} सुरक्षित स्मार्ट ऑफ़र तैयार हैं। कृपया भेजने से पहले जांचें।`
@@ -127,7 +149,11 @@ export const OffersPage: React.FC = () => {
   };
 
   const toggleReviewed = (offerId: string) => {
-    setReviewedIds((prev) => ({ ...prev, [offerId]: !prev[offerId] }));
+    setReviewedIds((prev) => {
+      const next = !prev[offerId];
+      setOfferReviewed(offerId, next);
+      return { ...prev, [offerId]: next };
+    });
   };
 
   return (

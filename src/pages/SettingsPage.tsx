@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Database,
   Download,
   RefreshCw,
   RotateCcw,
@@ -10,6 +11,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { AiStatusBadge } from '../components/StatusBadge';
+import { getApiBaseUrl } from '../config/api';
 import { LANG_META } from '../data/translations';
 import {
   checkTeluguTtsStatus,
@@ -31,6 +33,13 @@ export const SettingsPage: React.FC = () => {
     aiHealth,
     aiChecking,
     refreshAiHealth,
+    dbStatus,
+    dbSyncing,
+    dbSyncError,
+    dbNeedsMigration,
+    dbLocalPendingCount,
+    refreshDbState,
+    migrateLocalToDb,
     voiceFeedbackEnabled,
     lastAnnouncement,
     announceSuccess,
@@ -48,7 +57,27 @@ export const SettingsPage: React.FC = () => {
   const [upiId, setUpiId] = useState(state.settings.upiId);
   const [saved, setSaved] = useState(false);
   const [backupMsg, setBackupMsg] = useState('');
+  const [dbMsg, setDbMsg] = useState('');
   const [ttsNotice, setTtsNotice] = useState('');
+
+  const handleMigrateToDb = async () => {
+    setDbMsg('Migrating local records safely (insert-only)...');
+    try {
+      const res = await migrateLocalToDb();
+      const totalInserted =
+        (res.inserted.customers ?? 0) +
+        (res.inserted.products ?? 0) +
+        (res.inserted.bills ?? 0) +
+        (res.inserted.ledger ?? 0) +
+        (res.inserted.offerSendLogs ?? 0) +
+        (res.inserted.offers ?? 0);
+      setDbMsg(
+        `Migration complete! Inserted ${totalInserted} new record(s) (customers: ${res.inserted.customers ?? 0}, products: ${res.inserted.products ?? 0}, bills: ${res.inserted.bills ?? 0}, ledger: ${res.inserted.ledger ?? 0}). Existing database rows were preserved.`,
+      );
+    } catch (err) {
+      setDbMsg(err instanceof Error ? err.message : 'Migration failed. Local data is safe.');
+    }
+  };
   const [teluguTtsStatus, setTeluguTtsStatus] = useState<TeluguTtsBackendStatus | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -120,7 +149,11 @@ export const SettingsPage: React.FC = () => {
       const text = await file.text();
       const parsed = parseImportedState(text);
       importState(parsed);
-      setBackupMsg('Backup restored successfully!');
+      setBackupMsg(
+        dbStatus?.connected
+          ? 'Backup restored locally! Click "Migrate Local Data (Safe)" above to insert any new records into Supabase without overwriting existing rows.'
+          : 'Backup restored successfully!',
+      );
     } catch (err) {
       setBackupMsg(err instanceof Error ? err.message : 'Could not import backup.');
     }
@@ -390,6 +423,91 @@ export const SettingsPage: React.FC = () => {
           )}
           {ttsNotice && <span className="text-xs font-semibold text-[#0b4a3f]">{ttsNotice}</span>}
         </div>
+      </div>
+
+      {/* Cloud Database (Supabase PostgreSQL) */}
+      <div className="rounded-3xl border border-[#e4e1d8] bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={`flex h-10 w-10 items-center justify-center rounded-xl ${
+                dbStatus?.connected
+                  ? 'bg-[#e6f2ef] text-[#0f5f51]'
+                  : 'bg-[#f1efe8] text-[#5a6761]'
+              }`}
+            >
+              <Database className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-[#18221e]">
+                Cloud Database (Supabase PostgreSQL)
+              </h2>
+              <p className="text-xs text-[#5a6761]">
+                Backend target: <code>{getApiBaseUrl() || 'Local proxy (/api)'}</code> • Credentials stay strictly on the server.
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold ${
+              !isOnline
+                ? 'bg-amber-50 text-amber-800'
+                : dbStatus?.connected
+                  ? 'bg-[#e6f2ef] text-[#0b4a3f]'
+                  : dbStatus && !dbStatus.configured
+                    ? 'bg-amber-50 text-amber-800'
+                    : 'bg-rose-50 text-rose-700'
+            }`}
+          >
+            {!isOnline
+              ? 'Offline (Local Cache)'
+              : dbSyncing
+                ? 'Syncing…'
+                : dbStatus?.connected
+                  ? 'Connected'
+                  : dbStatus && !dbStatus.configured
+                    ? 'Not Configured'
+                    : 'Unavailable'}
+          </span>
+        </div>
+
+        <p className="mt-3 text-xs text-[#394540]">
+          {dbNeedsMigration && dbLocalPendingCount > 0 && dbStatus?.connected
+            ? `Found ${dbLocalPendingCount} local record(s) not yet in Supabase. Your localStorage data has been kept untouched — click "Migrate Local Data (Safe)" to insert them without overwriting or deleting existing database rows.`
+            : dbNeedsMigration
+              ? 'Your Supabase database is connected and empty. Migrate your existing browser records safely (insert-only — never overwrites or deletes existing rows).'
+              : dbStatus?.connected
+                ? `Synced records: ${state.customers.length} customers, ${state.products.length} products, ${state.bills.length} bills, ${state.ledger.length} ledger entries.`
+                : dbStatus?.message ||
+                  'Changes are saved locally in this browser until the database is reachable.'}
+        </p>
+
+        <div className="mt-4 flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => void refreshDbState()}
+            disabled={!isOnline || dbSyncing}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-4 py-2 text-xs font-bold text-[#18221e] hover:bg-[#f1efe8] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${dbSyncing ? 'animate-spin' : ''}`} />
+            Sync from Database
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleMigrateToDb()}
+            disabled={!isOnline || !dbStatus?.connected || dbSyncing}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#0f5f51] px-4 py-2 text-xs font-bold text-white hover:bg-[#0b4a3f] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Migrate Local Data (Safe)
+          </button>
+        </div>
+
+        {(dbMsg || dbSyncError) && (
+          <p className={`mt-3 text-xs font-semibold ${dbSyncError && !dbMsg ? 'text-rose-700' : 'text-[#0b4a3f]'}`}>
+            {dbMsg || dbSyncError}
+          </p>
+        )}
       </div>
 
       {/* Data Backup & Reset */}

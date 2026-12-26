@@ -1,0 +1,1096 @@
+"""Transactional database repository for DukaanMitra AI.
+
+Design rules:
+- Customer balance is ALWAYS derived from ledger_entries (sum(credit) - sum(payment)).
+- payments rows mirror payment ledger_entries 1-to-1 for audit metadata (never double-counted).
+- migrate_snapshot() is strictly INSERT-ONLY (skips existing IDs/phones/bill numbers; never overwrites or deletes).
+- create_bill_atomic() updates customer, bill, bill_items, products, ledger_entries, and next_bill_number in ONE transaction.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import desc, func, select
+from sqlalchemy.orm import Session, selectinload
+
+try:
+    from models import (
+        BillItemRow,
+        BillRow,
+        CustomerRow,
+        LedgerEntryRow,
+        OfferRow,
+        OfferSendLogRow,
+        PaymentRow,
+        ProductRow,
+        ShopSettingsRow,
+    )
+except ImportError:
+    from server.models import (  # type: ignore[no-redef]
+        BillItemRow,
+        BillRow,
+        CustomerRow,
+        LedgerEntryRow,
+        OfferRow,
+        OfferSendLogRow,
+        PaymentRow,
+        ProductRow,
+        ShopSettingsRow,
+    )
+
+_HONORIFICS = {
+    "mr", "mrs", "ms", "miss", "dr", "shri", "sri", "smt", "ji", "garu",
+    "andi", "bhai", "bhaiya", "anna", "akka", "sir", "madam",
+    "जी", "श्री", "श्रीमती", "గారు", "అండి", "శ్రీ", "శ్రీమతి",
+}
+_WALK_IN_NAMES = {
+    "", "walk in", "walk in customer", "walkin", "walkin customer",
+    "customer", "cash customer", "unknown", "unknown customer", "na", "n a", "none",
+}
+_NON_WORD_RE = re.compile(r"[^\w\s\u0900-\u097F\u0C00-\u0C7F]+", re.UNICODE)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _round_money(value: float) -> float:
+    return round(float(value), 2)
+
+
+def _uid(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:12]}"
+
+
+def normalize_phone(phone: str | None) -> str:
+    if not phone:
+        return ""
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) == 10:
+        return digits
+    if len(digits) == 11 and digits.startswith("0"):
+        return digits[1:]
+    if len(digits) == 12 and digits.startswith("91"):
+        return digits[2:]
+    if len(digits) > 10:
+        return digits[-10:]
+    return ""
+
+
+def normalize_name(name: str | None) -> str:
+    if not name:
+        return ""
+    cleaned = _NON_WORD_RE.sub(" ", name.strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    tokens = cleaned.split(" ")
+    while len(tokens) > 1 and tokens[0] in _HONORIFICS:
+        tokens.pop(0)
+    while len(tokens) > 1 and tokens[-1] in _HONORIFICS:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def is_walk_in_name(name: str | None) -> bool:
+    return normalize_name(name) in _WALK_IN_NAMES
+
+
+def _find_customer_match(
+    session: Session,
+    *,
+    customer_id: str | None = None,
+    name: str | None = None,
+    phone: str | None = None,
+    exclude_id: str | None = None,
+) -> CustomerRow | None:
+    if customer_id and customer_id != exclude_id:
+        found = session.get(CustomerRow, customer_id)
+        if found:
+            return found
+
+    norm_phone = normalize_phone(phone)
+    if norm_phone:
+        stmt = select(CustomerRow).where(CustomerRow.phone == norm_phone)
+        if exclude_id:
+            stmt = stmt.where(CustomerRow.id != exclude_id)
+        found = session.execute(stmt).scalar_one_or_none()
+        if found:
+            return found
+
+    if name and not is_walk_in_name(name):
+        target = normalize_name(name)
+        if target:
+            stmt = select(CustomerRow)
+            if exclude_id:
+                stmt = stmt.where(CustomerRow.id != exclude_id)
+            for row in session.execute(stmt).scalars():
+                if normalize_name(row.name) == target:
+                    return row
+
+    return None
+
+
+def compute_customer_balance(session: Session, customer_id: str) -> float:
+    entries = (
+        session.execute(
+            select(LedgerEntryRow).where(LedgerEntryRow.customer_id == customer_id)
+        )
+        .scalars()
+        .all()
+    )
+    total = sum(e.amount if e.entry_type == "credit" else -e.amount for e in entries)
+    return _round_money(max(0.0, total))
+
+
+# ---------- Serializers (match frontend TypeScript interfaces 1-to-1) ----------
+
+
+def serialize_settings(row: ShopSettingsRow) -> dict[str, Any]:
+    return {
+        "shopName": row.shop_name,
+        "ownerName": row.owner_name,
+        "phone": row.phone,
+        "address": row.address,
+        "upiId": row.upi_id,
+        "defaultLanguage": row.default_language,
+        "voiceLanguage": row.voice_language,
+        "voiceFeedbackEnabled": bool(row.voice_feedback_enabled),
+    }
+
+
+def serialize_customer(row: CustomerRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "phone": row.phone,
+        "preferredLanguage": row.preferred_language,
+        "address": row.address or "",
+        "creditLimit": float(row.credit_limit),
+        "notes": row.notes or "",
+        "createdAt": row.created_at,
+    }
+
+
+def serialize_product(row: ProductRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "aliases": list(row.aliases or []),
+        "category": row.category,
+        "unit": row.unit,
+        "costPrice": float(row.cost_price),
+        "sellingPrice": float(row.selling_price),
+        "stock": float(row.stock),
+        "lowStockThreshold": float(row.low_stock_threshold),
+        "unitsSold30d": float(row.units_sold_30d),
+    }
+
+
+def serialize_bill(row: BillRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "billNumber": row.bill_number,
+        "customerId": row.customer_id,
+        "customerName": row.customer_name,
+        "items": [
+            {
+                "productId": item.product_id or "",
+                "productName": item.product_name,
+                "unit": item.unit,
+                "quantity": float(item.quantity),
+                "unitCost": float(item.unit_cost),
+                "unitPrice": float(item.unit_price),
+                "lineTotal": float(item.line_total),
+                "lineProfit": float(item.line_profit),
+            }
+            for item in row.items
+        ],
+        "discount": float(row.discount),
+        "subtotal": float(row.subtotal),
+        "total": float(row.total),
+        "totalCost": float(row.total_cost),
+        "totalProfit": float(row.total_profit),
+        "amountPaid": float(row.amount_paid),
+        "creditAmount": float(row.credit_amount),
+        "paymentMode": row.payment_mode,
+        "source": row.source,
+        "rawCommand": row.raw_command,
+        "language": row.language,
+        "createdAt": row.created_at,
+    }
+
+
+def serialize_ledger_entry(row: LedgerEntryRow) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": row.id,
+        "customerId": row.customer_id,
+        "type": row.entry_type,
+        "amount": float(row.amount),
+        "note": row.note,
+        "createdAt": row.created_at,
+    }
+    if row.payment_mode:
+        data["paymentMode"] = row.payment_mode
+    if row.bill_id:
+        data["billId"] = row.bill_id
+    return data
+
+
+def serialize_offer_send_log(row: OfferSendLogRow) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": row.id,
+        "offerId": row.offer_id,
+        "offerTitle": row.offer_title,
+        "customerId": row.customer_id or "",
+        "customerName": row.customer_name,
+        "phone": row.phone,
+        "language": row.language,
+        "message": row.message,
+        "status": row.status,
+        "preparedAt": row.prepared_at,
+    }
+    if row.opened_at:
+        data["openedAt"] = row.opened_at
+    return data
+
+
+def serialize_offer(row: OfferRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "type": row.type,
+        "items": list(row.items or []),
+        "originalTotal": float(row.original_total),
+        "offerPrice": float(row.offer_price),
+        "discountAmount": float(row.discount_amount),
+        "discountPct": float(row.discount_pct),
+        "unitCostTotal": float(row.unit_cost_total),
+        "estimatedProfit": float(row.estimated_profit),
+        "profitMarginPct": float(row.profit_margin_pct),
+        "reasoning": row.reasoning,
+        "targetAudience": row.target_audience,
+        "promoMessage": row.promo_message,
+        "targetCustomerIds": list(row.target_customer_ids or []),
+        "targetCustomerNames": list(row.target_customer_names or []),
+        "validityDays": row.validity_days,
+        "validUntil": row.valid_until,
+        "estimatedBusinessBenefit": row.estimated_business_benefit,
+        "profitSafetyStatus": row.profit_safety_status,
+        "stockAvailable": bool(row.stock_available),
+        "maxBundlesInStock": row.max_bundles_in_stock,
+        "safetyNotes": list(row.safety_notes or []),
+        "language": row.language,
+        "reviewed": bool(row.reviewed),
+        "createdAt": row.created_at,
+    }
+
+
+def _get_or_create_settings(session: Session) -> ShopSettingsRow:
+    row = session.get(ShopSettingsRow, "default")
+    if row is not None:
+        return row
+    row = ShopSettingsRow(
+        id="default",
+        shop_name="Sri Lakshmi Kirana & General Store",
+        owner_name="Venkatesh Rao",
+        phone="",
+        address="",
+        upi_id="",
+        default_language="en",
+        voice_language="en-IN",
+        voice_feedback_enabled=True,
+        next_bill_number=1001,
+        updated_at=_now_iso(),
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def get_full_state(session: Session) -> dict[str, Any]:
+    counts = get_table_counts(session)
+    settings_row = session.get(ShopSettingsRow, "default")
+    has_data = settings_row is not None or any(
+        counts[k] > 0 for k in ("customers", "products", "bills", "ledger", "offerSendLogs", "offers")
+    )
+
+    products = session.execute(select(ProductRow).order_by(ProductRow.name.asc())).scalars().all()
+    customers = session.execute(select(CustomerRow).order_by(desc(CustomerRow.created_at))).scalars().all()
+    bills = (
+        session.execute(
+            select(BillRow).options(selectinload(BillRow.items)).order_by(desc(BillRow.created_at))
+        )
+        .scalars()
+        .all()
+    )
+    ledger = session.execute(select(LedgerEntryRow).order_by(desc(LedgerEntryRow.created_at))).scalars().all()
+    offer_logs = (
+        session.execute(select(OfferSendLogRow).order_by(desc(OfferSendLogRow.prepared_at)))
+        .scalars()
+        .all()
+    )
+    offers = session.execute(select(OfferRow).order_by(desc(OfferRow.created_at))).scalars().all()
+
+    return {
+        "hasData": has_data,
+        "counts": counts,
+        "settings": serialize_settings(settings_row) if settings_row else None,
+        "nextBillNumber": settings_row.next_bill_number if settings_row else 1001,
+        "products": [serialize_product(p) for p in products],
+        "customers": [serialize_customer(c) for c in customers],
+        "bills": [serialize_bill(b) for b in bills],
+        "ledger": [serialize_ledger_entry(l) for l in ledger],
+        "offerSendLogs": [serialize_offer_send_log(o) for o in offer_logs],
+        "savedOffers": [serialize_offer(o) for o in offers],
+    }
+
+
+def get_table_counts(session: Session) -> dict[str, int]:
+    return {
+        "settings": session.execute(select(func.count()).select_from(ShopSettingsRow)).scalar_one(),
+        "customers": session.execute(select(func.count()).select_from(CustomerRow)).scalar_one(),
+        "products": session.execute(select(func.count()).select_from(ProductRow)).scalar_one(),
+        "bills": session.execute(select(func.count()).select_from(BillRow)).scalar_one(),
+        "billItems": session.execute(select(func.count()).select_from(BillItemRow)).scalar_one(),
+        "ledger": session.execute(select(func.count()).select_from(LedgerEntryRow)).scalar_one(),
+        "payments": session.execute(select(func.count()).select_from(PaymentRow)).scalar_one(),
+        "offers": session.execute(select(func.count()).select_from(OfferRow)).scalar_one(),
+        "offerSendLogs": session.execute(select(func.count()).select_from(OfferSendLogRow)).scalar_one(),
+    }
+
+
+# ---------- Settings ----------
+
+
+def update_settings(session: Session, patch: dict[str, Any]) -> dict[str, Any]:
+    row = _get_or_create_settings(session)
+    field_map = {
+        "shopName": "shop_name",
+        "ownerName": "owner_name",
+        "phone": "phone",
+        "address": "address",
+        "upiId": "upi_id",
+        "defaultLanguage": "default_language",
+        "voiceLanguage": "voice_language",
+        "voiceFeedbackEnabled": "voice_feedback_enabled",
+    }
+    for api_key, col in field_map.items():
+        if api_key in patch and patch[api_key] is not None:
+            setattr(row, col, patch[api_key])
+    row.updated_at = _now_iso()
+    session.commit()
+    session.refresh(row)
+    return serialize_settings(row)
+
+
+# ---------- Products ----------
+
+
+def upsert_product(session: Session, data: dict[str, Any]) -> dict[str, Any]:
+    pid = str(data.get("id") or _uid("prod"))
+    row = session.get(ProductRow, pid)
+    now = _now_iso()
+    if row is None:
+        row = ProductRow(id=pid, updated_at=now)
+        session.add(row)
+    row.name = str(data["name"]).strip()
+    row.aliases = list(data.get("aliases") or [])
+    row.category = str(data.get("category") or "General").strip() or "General"
+    row.unit = str(data.get("unit") or "piece")
+    row.cost_price = max(0.0, float(data["costPrice"]))
+    row.selling_price = max(0.0, float(data["sellingPrice"]))
+    row.stock = max(0.0, float(data["stock"]))
+    row.low_stock_threshold = max(0.0, float(data.get("lowStockThreshold", 5)))
+    row.units_sold_30d = max(0.0, float(data.get("unitsSold30d", 0)))
+    row.updated_at = now
+    session.commit()
+    session.refresh(row)
+    return serialize_product(row)
+
+
+def delete_product(session: Session, product_id: str) -> bool:
+    row = session.get(ProductRow, product_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True
+
+
+# ---------- Customers ----------
+
+
+def create_customer(session: Session, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Create customer if no exact phone/normalized-name match exists. Returns (customer, created)."""
+    norm_phone = normalize_phone(data.get("phone"))
+    existing = _find_customer_match(
+        session,
+        customer_id=data.get("id"),
+        name=data.get("name"),
+        phone=norm_phone,
+    )
+    if existing:
+        return serialize_customer(existing), False
+
+    now = _now_iso()
+    row = CustomerRow(
+        id=str(data.get("id") or _uid("cust")),
+        name=str(data["name"]).strip(),
+        phone=norm_phone,
+        preferred_language=str(data.get("preferredLanguage") or "en"),
+        address=str(data.get("address") or "").strip() or None,
+        credit_limit=max(0.0, float(data.get("creditLimit", 3000))),
+        notes=str(data.get("notes") or "").strip() or None,
+        created_at=str(data.get("createdAt") or now),
+        updated_at=now,
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return serialize_customer(row), True
+
+
+def update_customer(session: Session, customer_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    row = session.get(CustomerRow, customer_id)
+    if row is None:
+        raise KeyError("Customer not found.")
+    norm_phone = normalize_phone(data.get("phone"))
+    dup = _find_customer_match(
+        session,
+        name=data.get("name"),
+        phone=norm_phone,
+        exclude_id=customer_id,
+    )
+    if dup is not None:
+        raise ValueError(f"Matches existing customer '{dup.name}'.")
+
+    row.name = str(data["name"]).strip()
+    row.phone = norm_phone
+    row.preferred_language = str(data.get("preferredLanguage") or row.preferred_language)
+    row.address = str(data.get("address") or "").strip() or None
+    row.credit_limit = max(0.0, float(data.get("creditLimit", row.credit_limit)))
+    row.notes = str(data.get("notes") or "").strip() or None
+    row.updated_at = _now_iso()
+    session.commit()
+    session.refresh(row)
+    return serialize_customer(row)
+
+
+def delete_customer(session: Session, customer_id: str) -> bool:
+    row = session.get(CustomerRow, customer_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True
+
+
+# ---------- Atomic Bills, Items, Stock Deduction & Credit Ledger ----------
+
+
+def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a bill, match/auto-register customer, deduct stock, and write credit ledger in ONE transaction."""
+    items_input: list[dict[str, Any]] = payload.get("items") or []
+    if not items_input:
+        raise ValueError("Bill must contain at least one item.")
+
+    settings_row = _get_or_create_settings(session)
+    now = _now_iso()
+    bill_id = str(payload.get("id") or _uid("bill"))
+    bill_number = f"DM-{settings_row.next_bill_number}"
+
+    subtotal = _round_money(sum(float(i["lineTotal"]) for i in items_input))
+    total_cost = _round_money(sum(float(i["unitCost"]) * float(i["quantity"]) for i in items_input))
+    safe_discount = min(subtotal, max(0.0, _round_money(float(payload.get("discount", 0)))))
+    total = _round_money(subtotal - safe_discount)
+    safe_paid = min(total, max(0.0, _round_money(float(payload.get("amountPaid", 0)))))
+    credit_amount = _round_money(max(0.0, total - safe_paid))
+
+    norm_phone = normalize_phone(payload.get("customerPhone"))
+    existing = _find_customer_match(
+        session,
+        customer_id=payload.get("customerId"),
+        name=payload.get("customerName"),
+        phone=norm_phone,
+    )
+
+    created_customer: CustomerRow | None = None
+    customer_status = "walk_in"
+    resolved_customer_id: str | None = None
+    resolved_customer_name = "Walk-in Customer"
+
+    if existing is not None:
+        resolved_customer_id = existing.id
+        resolved_customer_name = existing.name
+        customer_status = "matched"
+        if not normalize_phone(existing.phone) and norm_phone:
+            existing.phone = norm_phone
+            existing.updated_at = now
+    elif not is_walk_in_name(payload.get("customerName")):
+        created_customer = CustomerRow(
+            id=_uid("cust"),
+            name=str(payload["customerName"]).strip(),
+            phone=norm_phone,
+            preferred_language=str(payload.get("language") or "en"),
+            credit_limit=3000.0,
+            notes=f"Auto-registered from bill {bill_number}",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(created_customer)
+        session.flush()
+        resolved_customer_id = created_customer.id
+        resolved_customer_name = created_customer.name
+        customer_status = "created"
+
+    bill_row = BillRow(
+        id=bill_id,
+        bill_number=bill_number,
+        customer_id=resolved_customer_id,
+        customer_name=resolved_customer_name,
+        discount=safe_discount,
+        subtotal=subtotal,
+        total=total,
+        total_cost=total_cost,
+        total_profit=_round_money(total - total_cost),
+        amount_paid=safe_paid,
+        credit_amount=credit_amount,
+        payment_mode=str(payload.get("paymentMode") or "cash"),
+        source=str(payload.get("source") or "manual"),
+        raw_command=payload.get("rawCommand"),
+        language=str(payload.get("language") or "en"),
+        created_at=now,
+    )
+    session.add(bill_row)
+
+    for idx, item in enumerate(items_input):
+        pid = str(item.get("productId") or "").strip() or None
+        product = session.get(ProductRow, pid) if pid else None
+        qty = float(item["quantity"])
+        if product is not None:
+            product.stock = _round_money(max(0.0, product.stock - qty))
+            product.units_sold_30d = _round_money(product.units_sold_30d + qty)
+            product.updated_at = now
+
+        session.add(
+            BillItemRow(
+                id=f"{bill_id}-item-{idx + 1}",
+                bill_id=bill_id,
+                product_id=product.id if product else None,
+                product_name=str(item["productName"]),
+                unit=str(item.get("unit") or "piece"),
+                quantity=qty,
+                unit_cost=float(item["unitCost"]),
+                unit_price=float(item["unitPrice"]),
+                line_total=float(item["lineTotal"]),
+                line_profit=float(item["lineProfit"]),
+            )
+        )
+
+    ledger_row: LedgerEntryRow | None = None
+    if resolved_customer_id and credit_amount > 0:
+        ledger_row = LedgerEntryRow(
+            id=_uid("led"),
+            customer_id=resolved_customer_id,
+            entry_type="credit",
+            amount=credit_amount,
+            bill_id=bill_id,
+            note=f"Credit from bill {bill_number}",
+            created_at=now,
+        )
+        session.add(ledger_row)
+
+    settings_row.next_bill_number += 1
+    settings_row.updated_at = now
+
+    session.commit()
+    session.refresh(bill_row)
+    return {
+        "bill": serialize_bill(bill_row),
+        "customerStatus": customer_status,
+        "customer": serialize_customer(created_customer) if created_customer else (
+            serialize_customer(existing) if existing else None
+        ),
+        "ledgerEntry": serialize_ledger_entry(ledger_row) if ledger_row else None,
+        "nextBillNumber": settings_row.next_bill_number,
+    }
+
+
+# ---------- Atomic Ledger & Payment Audit Records ----------
+
+
+def record_ledger_entry_atomic(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """Record a credit or payment entry atomically. Payments also save a 1-to-1 audit receipt."""
+    amount = _round_money(float(payload.get("amount", 0)))
+    if amount <= 0:
+        raise ValueError("Amount must be greater than zero.")
+
+    customer = session.get(CustomerRow, str(payload["customerId"]))
+    if customer is None:
+        raise KeyError("Customer not found.")
+
+    entry_id = str(payload.get("id") or _uid("led"))
+    existing = session.get(LedgerEntryRow, entry_id)
+    if existing is not None:
+        return {
+            "entry": serialize_ledger_entry(existing),
+            "duplicate": True,
+            "remainingBalance": compute_customer_balance(session, customer.id),
+        }
+
+    entry_type = str(payload["entryType"])
+    if entry_type not in ("credit", "payment"):
+        raise ValueError("entryType must be 'credit' or 'payment'.")
+
+    previous_balance = compute_customer_balance(session, customer.id)
+    now = str(payload.get("createdAt") or _now_iso())
+    note = str(payload.get("note") or "").strip() or (
+        "Payment received" if entry_type == "payment" else "Manual credit added"
+    )
+    payment_mode = payload.get("paymentMode") if entry_type == "payment" else None
+
+    ledger_row = LedgerEntryRow(
+        id=entry_id,
+        customer_id=customer.id,
+        entry_type=entry_type,
+        amount=amount,
+        payment_mode=payment_mode,
+        bill_id=payload.get("billId"),
+        note=note,
+        created_at=now,
+    )
+    session.add(ledger_row)
+
+    payment_row: PaymentRow | None = None
+    remaining_balance = previous_balance
+    if entry_type == "payment":
+        diff = _round_money(previous_balance - amount)
+        remaining_balance = diff if diff > 0 else 0.0
+        if previous_balance > 0 and remaining_balance > 0:
+            kind = "partial"
+        elif diff < 0:
+            kind = "overpayment"
+        else:
+            kind = "full"
+
+        payment_row = PaymentRow(
+            id=_uid("pay"),
+            ledger_entry_id=entry_id,
+            customer_id=customer.id,
+            bill_id=payload.get("billId"),
+            amount=amount,
+            payment_mode=payment_mode,
+            previous_balance=previous_balance,
+            remaining_balance=remaining_balance,
+            settlement_kind=kind,
+            note=note,
+            created_at=now,
+        )
+        session.add(payment_row)
+    else:
+        remaining_balance = _round_money(previous_balance + amount)
+
+    session.commit()
+    session.refresh(ledger_row)
+    return {
+        "entry": serialize_ledger_entry(ledger_row),
+        "duplicate": False,
+        "previousBalance": previous_balance,
+        "remainingBalance": remaining_balance,
+        "settlementKind": payment_row.settlement_kind if payment_row else None,
+        "paymentId": payment_row.id if payment_row else None,
+    }
+
+
+# ---------- Offers & WhatsApp Tracking Logs ----------
+
+
+def save_offers(session: Session, offers: list[dict[str, Any]], language: str = "en") -> list[dict[str, Any]]:
+    now = _now_iso()
+    saved: list[dict[str, Any]] = []
+    for raw in offers:
+        oid = str(raw.get("id") or _uid("offer"))
+        row = session.get(OfferRow, oid)
+        if row is None:
+            row = OfferRow(id=oid, created_at=str(raw.get("createdAt") or now))
+            session.add(row)
+        row.title = str(raw.get("title") or "Smart Offer")
+        row.type = str(raw.get("type") or "combo")
+        row.items = list(raw.get("items") or [])
+        row.original_total = float(raw.get("originalTotal", 0))
+        row.offer_price = float(raw.get("offerPrice", 0))
+        row.discount_amount = float(raw.get("discountAmount", 0))
+        row.discount_pct = float(raw.get("discountPct", 0))
+        row.unit_cost_total = float(raw.get("unitCostTotal", 0))
+        row.estimated_profit = float(raw.get("estimatedProfit", 0))
+        row.profit_margin_pct = float(raw.get("profitMarginPct", 0))
+        row.reasoning = str(raw.get("reasoning") or "")
+        row.target_audience = str(raw.get("targetAudience") or "")
+        row.promo_message = str(raw.get("promoMessage") or "")
+        row.target_customer_ids = list(raw.get("targetCustomerIds") or [])
+        row.target_customer_names = list(raw.get("targetCustomerNames") or [])
+        row.validity_days = raw.get("validityDays")
+        row.valid_until = raw.get("validUntil")
+        row.estimated_business_benefit = raw.get("estimatedBusinessBenefit")
+        row.profit_safety_status = raw.get("profitSafetyStatus")
+        row.stock_available = bool(raw.get("stockAvailable", True))
+        row.max_bundles_in_stock = raw.get("maxBundlesInStock")
+        row.safety_notes = list(raw.get("safetyNotes") or [])
+        row.language = str(raw.get("language") or language)
+        row.reviewed = bool(raw.get("reviewed", row.reviewed or False))
+        session.flush()
+        saved.append(serialize_offer(row))
+    session.commit()
+    return saved
+
+
+def set_offer_reviewed(session: Session, offer_id: str, reviewed: bool) -> dict[str, Any] | None:
+    row = session.get(OfferRow, offer_id)
+    if row is None:
+        return None
+    row.reviewed = bool(reviewed)
+    session.commit()
+    session.refresh(row)
+    return serialize_offer(row)
+
+
+def upsert_offer_send_log(session: Session, log: dict[str, Any]) -> dict[str, Any]:
+    status = str(log.get("status") or "")
+    if status not in ("prepared", "whatsapp_opened"):
+        raise ValueError("Status must be 'prepared' or 'whatsapp_opened'.")
+
+    log_id = str(log["id"])
+    row = session.get(OfferSendLogRow, log_id)
+    cid = str(log.get("customerId") or "").strip() or None
+    if cid and session.get(CustomerRow, cid) is None:
+        cid = None
+
+    if row is None:
+        row = OfferSendLogRow(
+            id=log_id,
+            offer_id=str(log["offerId"]),
+            offer_title=str(log["offerTitle"]),
+            customer_id=cid,
+            customer_name=str(log["customerName"]),
+            phone=normalize_phone(log.get("phone")),
+            language=str(log.get("language") or "en"),
+            message=str(log["message"]),
+            status=status,
+            prepared_at=str(log.get("preparedAt") or _now_iso()),
+            opened_at=log.get("openedAt"),
+        )
+        session.add(row)
+    else:
+        row.message = str(log["message"])
+        row.status = status
+        if log.get("openedAt"):
+            row.opened_at = str(log["openedAt"])
+    session.commit()
+    session.refresh(row)
+    return serialize_offer_send_log(row)
+
+
+# ---------- Safe, Insert-Only Migration from localStorage ----------
+
+
+def migrate_snapshot(session: Session, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Safely insert localStorage records into PostgreSQL WITHOUT overwriting or deleting existing rows."""
+    now = _now_iso()
+    inserted = {
+        "settings": 0,
+        "customers": 0,
+        "products": 0,
+        "bills": 0,
+        "billItems": 0,
+        "ledger": 0,
+        "payments": 0,
+        "offers": 0,
+        "offerSendLogs": 0,
+    }
+    skipped = {k: 0 for k in inserted}
+
+    # 1. Settings (insert only if singleton row does not already exist)
+    settings_in = snapshot.get("settings")
+    if isinstance(settings_in, dict):
+        if session.get(ShopSettingsRow, "default") is None:
+            session.add(
+                ShopSettingsRow(
+                    id="default",
+                    shop_name=str(settings_in.get("shopName") or "My Kirana Shop"),
+                    owner_name=str(settings_in.get("ownerName") or "Shopkeeper"),
+                    phone=str(settings_in.get("phone") or ""),
+                    address=str(settings_in.get("address") or ""),
+                    upi_id=str(settings_in.get("upiId") or ""),
+                    default_language=str(settings_in.get("defaultLanguage") or "en"),
+                    voice_language=str(settings_in.get("voiceLanguage") or "en-IN"),
+                    voice_feedback_enabled=bool(settings_in.get("voiceFeedbackEnabled", True)),
+                    next_bill_number=max(1, int(snapshot.get("nextBillNumber") or 1001)),
+                    updated_at=now,
+                )
+            )
+            inserted["settings"] = 1
+        else:
+            skipped["settings"] = 1
+            # Only advance next_bill_number upward so new bills never collide.
+            existing_settings = session.get(ShopSettingsRow, "default")
+            incoming_seq = int(snapshot.get("nextBillNumber") or 1001)
+            if existing_settings and incoming_seq > existing_settings.next_bill_number:
+                existing_settings.next_bill_number = incoming_seq
+
+    session.flush()
+
+    # 2. Customers (skip existing ID or duplicate non-empty phone)
+    customer_id_map: dict[str, str] = {}
+    for c in snapshot.get("customers") or []:
+        cid = str(c["id"])
+        norm_phone = normalize_phone(c.get("phone"))
+        if session.get(CustomerRow, cid) is not None:
+            customer_id_map[cid] = cid
+            skipped["customers"] += 1
+            continue
+        if norm_phone:
+            dup = session.execute(
+                select(CustomerRow).where(CustomerRow.phone == norm_phone)
+            ).scalar_one_or_none()
+            if dup is not None:
+                customer_id_map[cid] = dup.id
+                skipped["customers"] += 1
+                continue
+        session.add(
+            CustomerRow(
+                id=cid,
+                name=str(c["name"]).strip(),
+                phone=norm_phone,
+                preferred_language=str(c.get("preferredLanguage") or "en"),
+                address=str(c.get("address") or "").strip() or None,
+                credit_limit=max(0.0, float(c.get("creditLimit", 3000))),
+                notes=str(c.get("notes") or "").strip() or None,
+                created_at=str(c.get("createdAt") or now),
+                updated_at=now,
+            )
+        )
+        customer_id_map[cid] = cid
+        inserted["customers"] += 1
+
+    session.flush()
+
+    # 3. Products (insert only)
+    for p in snapshot.get("products") or []:
+        pid = str(p["id"])
+        if session.get(ProductRow, pid) is not None:
+            skipped["products"] += 1
+            continue
+        session.add(
+            ProductRow(
+                id=pid,
+                name=str(p["name"]).strip(),
+                aliases=list(p.get("aliases") or []),
+                category=str(p.get("category") or "General"),
+                unit=str(p.get("unit") or "piece"),
+                cost_price=max(0.0, float(p["costPrice"])),
+                selling_price=max(0.0, float(p["sellingPrice"])),
+                stock=max(0.0, float(p["stock"])),
+                low_stock_threshold=max(0.0, float(p.get("lowStockThreshold", 5))),
+                units_sold_30d=max(0.0, float(p.get("unitsSold30d", 0))),
+                updated_at=now,
+            )
+        )
+        inserted["products"] += 1
+
+    session.flush()
+
+    # 4. Bills & Bill Items (skip existing ID or existing bill_number)
+    for b in snapshot.get("bills") or []:
+        bid = str(b["id"])
+        bnum = str(b["billNumber"])
+        if (
+            session.get(BillRow, bid) is not None
+            or session.execute(select(BillRow).where(BillRow.bill_number == bnum)).scalar_one_or_none()
+            is not None
+        ):
+            skipped["bills"] += 1
+            continue
+        raw_cid = b.get("customerId")
+        mapped_cid = customer_id_map.get(str(raw_cid)) if raw_cid else None
+        if mapped_cid and session.get(CustomerRow, mapped_cid) is None:
+            mapped_cid = None
+
+        session.add(
+            BillRow(
+                id=bid,
+                bill_number=bnum,
+                customer_id=mapped_cid,
+                customer_name=str(b.get("customerName") or "Walk-in Customer"),
+                discount=max(0.0, float(b.get("discount", 0))),
+                subtotal=max(0.0, float(b.get("subtotal", 0))),
+                total=max(0.0, float(b.get("total", 0))),
+                total_cost=max(0.0, float(b.get("totalCost", 0))),
+                total_profit=float(b.get("totalProfit", 0)),
+                amount_paid=max(0.0, float(b.get("amountPaid", 0))),
+                credit_amount=max(0.0, float(b.get("creditAmount", 0))),
+                payment_mode=str(b.get("paymentMode") or "cash"),
+                source=str(b.get("source") or "manual"),
+                raw_command=b.get("rawCommand"),
+                language=str(b.get("language") or "en"),
+                created_at=str(b.get("createdAt") or now),
+            )
+        )
+        inserted["bills"] += 1
+
+        for idx, item in enumerate(b.get("items") or []):
+            qty = float(item.get("quantity", 0))
+            if qty <= 0:
+                continue
+            item_pid = str(item.get("productId") or "").strip() or None
+            if item_pid and session.get(ProductRow, item_pid) is None:
+                item_pid = None
+            session.add(
+                BillItemRow(
+                    id=f"{bid}-item-{idx + 1}",
+                    bill_id=bid,
+                    product_id=item_pid,
+                    product_name=str(item.get("productName") or "Item"),
+                    unit=str(item.get("unit") or "piece"),
+                    quantity=qty,
+                    unit_cost=max(0.0, float(item.get("unitCost", 0))),
+                    unit_price=max(0.0, float(item.get("unitPrice", 0))),
+                    line_total=max(0.0, float(item.get("lineTotal", 0))),
+                    line_profit=float(item.get("lineProfit", 0)),
+                )
+            )
+            inserted["billItems"] += 1
+
+    session.flush()
+
+    # 5. Ledger Entries & linked Payments (insert only, skip if customer missing or ID exists)
+    for l in snapshot.get("ledger") or []:
+        lid = str(l["id"])
+        if session.get(LedgerEntryRow, lid) is not None:
+            skipped["ledger"] += 1
+            continue
+        raw_cid = str(l["customerId"])
+        mapped_cid = customer_id_map.get(raw_cid, raw_cid)
+        if session.get(CustomerRow, mapped_cid) is None:
+            skipped["ledger"] += 1
+            continue
+        amt = float(l.get("amount", 0))
+        if amt <= 0:
+            skipped["ledger"] += 1
+            continue
+        entry_type = str(l["type"])
+        if entry_type not in ("credit", "payment"):
+            skipped["ledger"] += 1
+            continue
+        raw_bid = l.get("billId")
+        mapped_bid = str(raw_bid) if raw_bid and session.get(BillRow, str(raw_bid)) else None
+
+        session.add(
+            LedgerEntryRow(
+                id=lid,
+                customer_id=mapped_cid,
+                entry_type=entry_type,
+                amount=amt,
+                payment_mode=l.get("paymentMode") if entry_type == "payment" else None,
+                bill_id=mapped_bid,
+                note=str(l.get("note") or ""),
+                created_at=str(l.get("createdAt") or now),
+            )
+        )
+        inserted["ledger"] += 1
+
+        if entry_type == "payment":
+            session.add(
+                PaymentRow(
+                    id=f"pay-{lid}",
+                    ledger_entry_id=lid,
+                    customer_id=mapped_cid,
+                    bill_id=mapped_bid,
+                    amount=amt,
+                    payment_mode=l.get("paymentMode"),
+                    previous_balance=0.0,
+                    remaining_balance=0.0,
+                    settlement_kind="partial",
+                    note=str(l.get("note") or "Migrated payment"),
+                    created_at=str(l.get("createdAt") or now),
+                )
+            )
+            inserted["payments"] += 1
+
+    # 6. Offer Send Logs (insert only, enforce allowed statuses)
+    for o in snapshot.get("offerSendLogs") or []:
+        oid = str(o["id"])
+        status = str(o.get("status") or "")
+        if status not in ("prepared", "whatsapp_opened") or session.get(OfferSendLogRow, oid) is not None:
+            skipped["offerSendLogs"] += 1
+            continue
+        raw_cid = o.get("customerId")
+        mapped_cid = customer_id_map.get(str(raw_cid)) if raw_cid else None
+        if mapped_cid and session.get(CustomerRow, mapped_cid) is None:
+            mapped_cid = None
+
+        session.add(
+            OfferSendLogRow(
+                id=oid,
+                offer_id=str(o["offerId"]),
+                offer_title=str(o["offerTitle"]),
+                customer_id=mapped_cid,
+                customer_name=str(o["customerName"]),
+                phone=normalize_phone(o.get("phone")),
+                language=str(o.get("language") or "en"),
+                message=str(o["message"]),
+                status=status,
+                prepared_at=str(o.get("preparedAt") or now),
+                opened_at=o.get("openedAt"),
+            )
+        )
+        inserted["offerSendLogs"] += 1
+
+    # 7. Saved Offers (insert only)
+    for offer in snapshot.get("savedOffers") or []:
+        oid = str(offer.get("id") or "")
+        if not oid or session.get(OfferRow, oid) is not None:
+            skipped["offers"] += 1
+            continue
+        session.add(
+            OfferRow(
+                id=oid,
+                title=str(offer.get("title") or "Smart Offer"),
+                type=str(offer.get("type") or "combo"),
+                items=list(offer.get("items") or []),
+                original_total=float(offer.get("originalTotal", 0)),
+                offer_price=float(offer.get("offerPrice", 0)),
+                discount_amount=float(offer.get("discountAmount", 0)),
+                discount_pct=float(offer.get("discountPct", 0)),
+                unit_cost_total=float(offer.get("unitCostTotal", 0)),
+                estimated_profit=float(offer.get("estimatedProfit", 0)),
+                profit_margin_pct=float(offer.get("profitMarginPct", 0)),
+                reasoning=str(offer.get("reasoning") or ""),
+                target_audience=str(offer.get("targetAudience") or ""),
+                promo_message=str(offer.get("promoMessage") or ""),
+                target_customer_ids=list(offer.get("targetCustomerIds") or []),
+                target_customer_names=list(offer.get("targetCustomerNames") or []),
+                validity_days=offer.get("validityDays"),
+                valid_until=offer.get("validUntil"),
+                estimated_business_benefit=offer.get("estimatedBusinessBenefit"),
+                profit_safety_status=offer.get("profitSafetyStatus"),
+                stock_available=bool(offer.get("stockAvailable", True)),
+                max_bundles_in_stock=offer.get("maxBundlesInStock"),
+                safety_notes=list(offer.get("safetyNotes") or []),
+                language=str(offer.get("language") or "en"),
+                reviewed=bool(offer.get("reviewed", False)),
+                created_at=str(offer.get("createdAt") or now),
+            )
+        )
+        inserted["offers"] += 1
+
+    session.commit()
+    return {
+        "inserted": inserted,
+        "skipped": skipped,
+        "counts": get_table_counts(session),
+    }

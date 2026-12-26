@@ -3,6 +3,22 @@ import { createSeedState } from '../data/seedData';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { checkAiHealth } from '../services/api';
 import {
+  checkDbStatus,
+  fetchDbState,
+  migrateLocalSnapshot,
+  persistBillAtomic,
+  persistCustomerCreate,
+  persistCustomerUpdate,
+  persistLedgerEntry,
+  persistOfferReview,
+  persistOffers,
+  persistOfferSendLog,
+  persistProduct,
+  persistSettings,
+  removeCustomerDb,
+  removeProductDb,
+} from '../services/dbApi';
+import {
   replayLastAsync as replayLastSpeechAsync,
   speakAsync,
   stop as stopSpeech,
@@ -24,12 +40,21 @@ import {
   normalizePhone,
 } from '../utils/customerMatcher';
 import { getCustomerBalance, roundMoney } from './calculations';
-import { clearShopState, loadShopState, saveShopState } from './persistence';
+import {
+  clearShopState,
+  countUnsyncedNonSeedRecords,
+  hasSavedLocalState,
+  loadShopState,
+  saveLocalBackupIfAbsent,
+  saveShopState,
+} from './persistence';
 import type {
   AiHealthStatus,
   Bill,
   BillItem,
   Customer,
+  DbMigrateResult,
+  DbStatus,
   LangCode,
   LedgerEntry,
   OfferSendLog,
@@ -37,9 +62,11 @@ import type {
   Product,
   ShopSettings,
   ShopState,
+  SmartOffer,
 } from '../types/domain';
 
 export interface CreateBillPayload {
+  id?: string;
   customerId: string | null;
   customerName: string;
   customerPhone?: string;
@@ -87,6 +114,8 @@ export type ShopAction =
       };
     }
   | { type: 'UPSERT_OFFER_SEND_LOG'; payload: OfferSendLog }
+  | { type: 'SET_SAVED_OFFERS'; payload: SmartOffer[] }
+  | { type: 'SET_OFFER_REVIEWED'; payload: { id: string; reviewed: boolean } }
   | { type: 'IMPORT_STATE'; payload: ShopState }
   | { type: 'RESET_DEMO' };
 
@@ -169,7 +198,7 @@ export function shopReducer(state: ShopState, action: ShopAction): ShopState {
       const safePaid = Math.min(total, Math.max(0, roundMoney(amountPaid)));
       const creditAmount = roundMoney(Math.max(0, total - safePaid));
       const now = new Date().toISOString();
-      const billId = uid('bill');
+      const billId = action.payload.id || uid('bill');
       const billNumber = `DM-${state.nextBillNumber}`;
       const normalizedPhone = normalizePhone(customerPhone);
 
@@ -306,6 +335,17 @@ export function shopReducer(state: ShopState, action: ShopAction): ShopState {
       };
     }
 
+    case 'SET_SAVED_OFFERS':
+      return { ...state, savedOffers: action.payload };
+
+    case 'SET_OFFER_REVIEWED':
+      return {
+        ...state,
+        savedOffers: (state.savedOffers ?? []).map((offer) =>
+          offer.id === action.payload.id ? { ...offer, reviewed: action.payload.reviewed } : offer,
+        ),
+      };
+
     case 'IMPORT_STATE':
       return action.payload;
 
@@ -326,6 +366,15 @@ interface ShopContextValue {
   aiHealth: AiHealthStatus | null;
   aiChecking: boolean;
   refreshAiHealth: () => Promise<void>;
+  dbStatus: DbStatus | null;
+  dbSyncing: boolean;
+  dbSyncError: string;
+  dbNeedsMigration: boolean;
+  dbLocalPendingCount: number;
+  refreshDbState: () => Promise<void>;
+  migrateLocalToDb: () => Promise<DbMigrateResult>;
+  saveGeneratedOffers: (offers: SmartOffer[], language: LangCode) => Promise<void>;
+  setOfferReviewed: (offerId: string, reviewed: boolean) => void;
   voiceFeedbackEnabled: boolean;
   lastAnnouncement: TtsAnnouncement | null;
   announceSuccess: (text: string, langOverride?: TtsLangInput) => TtsSpeakResult;
@@ -375,6 +424,14 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isOnline = useOnlineStatus();
   const [aiHealth, setAiHealth] = useState<AiHealthStatus | null>(null);
   const [aiChecking, setAiChecking] = useState<boolean>(isOnline);
+  const [dbStatus, setDbStatus] = useState<DbStatus | null>(null);
+  const [dbSyncing, setDbSyncing] = useState<boolean>(false);
+  const [dbSyncError, setDbSyncError] = useState<string>('');
+  const [dbNeedsMigration, setDbNeedsMigration] = useState<boolean>(false);
+  const [dbLocalPendingCount, setDbLocalPendingCount] = useState<number>(0);
+  // Captured before the first saveShopState() effect so we know whether this browser
+  // already had real saved localStorage data vs. fresh default seed data.
+  const hadSavedLocalRef = useRef<boolean>(hasSavedLocalState());
   const [lastAnnouncement, setLastAnnouncement] = useState<TtsAnnouncement | null>(null);
   // Session-only payment alerts: never persisted or replayed on page refresh.
   const [paymentNotifications, setPaymentNotifications] = useState<PaymentAlert[]>([]);
@@ -513,10 +570,152 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!isOnline) {
       setAiHealth(null);
       setAiChecking(false);
+      setDbStatus(null);
+      setDbNeedsMigration(false);
       return;
     }
     void refreshAiHealth();
   }, [isOnline, refreshAiHealth]);
+
+  const hydrateFromDbResponse = useCallback(
+    (
+      remote: Awaited<ReturnType<typeof fetchDbState>>,
+      options?: { preserveLocalIfUnsynced?: boolean },
+    ) => {
+      if (!remote.hasData) {
+        setDbNeedsMigration(true);
+        setDbLocalPendingCount(
+          state.customers.length +
+            state.products.length +
+            state.bills.length +
+            state.ledger.length +
+            (state.offerSendLogs?.length ?? 0) +
+            (state.savedOffers?.length ?? 0),
+        );
+        return;
+      }
+
+      if (options?.preserveLocalIfUnsynced && hadSavedLocalRef.current) {
+        const pending = countUnsyncedNonSeedRecords(state, remote);
+        if (pending > 0) {
+          saveLocalBackupIfAbsent(state);
+          setDbNeedsMigration(true);
+          setDbLocalPendingCount(pending);
+          return;
+        }
+      }
+
+      setDbNeedsMigration(false);
+      setDbLocalPendingCount(0);
+      dispatch({
+        type: 'IMPORT_STATE',
+        payload: {
+          settings: remote.settings ?? state.settings,
+          products: remote.products,
+          customers: remote.customers,
+          bills: remote.bills,
+          ledger: remote.ledger,
+          nextBillNumber: remote.nextBillNumber,
+          offerSendLogs: remote.offerSendLogs,
+          savedOffers: remote.savedOffers,
+        },
+      });
+    },
+    [state],
+  );
+
+  const refreshDbState = useCallback(async () => {
+    if (!isBrowserOnline()) {
+      setDbStatus(null);
+      setDbNeedsMigration(false);
+      setDbLocalPendingCount(0);
+      return;
+    }
+    setDbSyncing(true);
+    setDbSyncError('');
+    try {
+      const status = await checkDbStatus();
+      setDbStatus(status);
+      if (status.configured && status.connected) {
+        const remote = await fetchDbState();
+        hydrateFromDbResponse(remote, { preserveLocalIfUnsynced: true });
+      }
+    } catch (err) {
+      setDbStatus({
+        provider: 'supabase-postgres',
+        configured: true,
+        connected: false,
+        message: err instanceof Error ? err.message : 'Database temporarily unreachable.',
+      });
+    } finally {
+      setDbSyncing(false);
+    }
+  }, [hydrateFromDbResponse]);
+
+  useEffect(() => {
+    if (isOnline) {
+      void refreshDbState();
+    }
+    // Run on connectivity transitions only to avoid re-hydrating over every local edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline]);
+
+  const runDbSync = useCallback(
+    (task: () => Promise<unknown>, fallbackMessage: string) => {
+      if (!isBrowserOnline() || !dbStatus?.connected) return;
+      void task()
+        .then(() => {
+          setDbSyncError('');
+        })
+        .catch((err) => {
+          setDbSyncError(err instanceof Error ? err.message : fallbackMessage);
+        });
+    },
+    [dbStatus?.connected],
+  );
+
+  const migrateLocalToDb = useCallback(async (): Promise<DbMigrateResult> => {
+    setDbSyncing(true);
+    setDbSyncError('');
+    try {
+      saveLocalBackupIfAbsent(state);
+      const result = await migrateLocalSnapshot(state);
+      const remote = await fetchDbState();
+      hydrateFromDbResponse(remote);
+      setDbNeedsMigration(false);
+      setDbLocalPendingCount(0);
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to migrate local data to database.';
+      setDbSyncError(msg);
+      throw err;
+    } finally {
+      setDbSyncing(false);
+    }
+  }, [hydrateFromDbResponse, state]);
+
+  const saveGeneratedOffers = useCallback(
+    async (offers: SmartOffer[], language: LangCode) => {
+      dispatch({ type: 'SET_SAVED_OFFERS', payload: offers });
+      if (!isBrowserOnline() || !dbStatus?.connected) return;
+      try {
+        const res = await persistOffers(offers, language);
+        dispatch({ type: 'SET_SAVED_OFFERS', payload: res.offers });
+        setDbSyncError('');
+      } catch (err) {
+        setDbSyncError(err instanceof Error ? err.message : 'Could not save offers to database.');
+      }
+    },
+    [dbStatus?.connected],
+  );
+
+  const setOfferReviewed = useCallback(
+    (offerId: string, reviewed: boolean) => {
+      dispatch({ type: 'SET_OFFER_REVIEWED', payload: { id: offerId, reviewed } });
+      runDbSync(() => persistOfferReview(offerId, reviewed), 'Could not update offer review status.');
+    },
+    [runDbSync],
+  );
 
   const setLang = (lang: LangCode) => {
     const voiceMap: Record<LangCode, ShopSettings['voiceLanguage']> = {
@@ -524,10 +723,12 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
       hi: 'hi-IN',
       te: 'te-IN',
     };
+    const patch = { defaultLanguage: lang, voiceLanguage: voiceMap[lang] };
     dispatch({
       type: 'UPDATE_SETTINGS',
-      payload: { defaultLanguage: lang, voiceLanguage: voiceMap[lang] },
+      payload: patch,
     });
+    runDbSync(() => persistSettings(patch), 'Could not sync language setting to database.');
   };
 
   const replayPaymentNotification = useCallback(
@@ -556,6 +757,15 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     aiHealth,
     aiChecking,
     refreshAiHealth,
+    dbStatus,
+    dbSyncing,
+    dbSyncError,
+    dbNeedsMigration,
+    dbLocalPendingCount,
+    refreshDbState,
+    migrateLocalToDb,
+    saveGeneratedOffers,
+    setOfferReviewed,
     voiceFeedbackEnabled,
     lastAnnouncement,
     announceSuccess,
@@ -567,11 +777,23 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     dismissPaymentNotification,
     replayPaymentNotification,
     clearPaymentNotificationHistory,
-    updateSettings: (patch) => dispatch({ type: 'UPDATE_SETTINGS', payload: patch }),
-    addProduct: (product) =>
-      dispatch({ type: 'ADD_PRODUCT', payload: { ...product, id: uid('prod') } }),
-    updateProduct: (product) => dispatch({ type: 'UPDATE_PRODUCT', payload: product }),
-    deleteProduct: (id) => dispatch({ type: 'DELETE_PRODUCT', payload: id }),
+    updateSettings: (patch) => {
+      dispatch({ type: 'UPDATE_SETTINGS', payload: patch });
+      runDbSync(() => persistSettings(patch), 'Could not save settings to database.');
+    },
+    addProduct: (product) => {
+      const created: Product = { ...product, id: uid('prod') };
+      dispatch({ type: 'ADD_PRODUCT', payload: created });
+      runDbSync(() => persistProduct(created), 'Could not save product to database.');
+    },
+    updateProduct: (product) => {
+      dispatch({ type: 'UPDATE_PRODUCT', payload: product });
+      runDbSync(() => persistProduct(product), 'Could not update product in database.');
+    },
+    deleteProduct: (id) => {
+      dispatch({ type: 'DELETE_PRODUCT', payload: id });
+      runDbSync(() => removeProductDb(id), 'Could not delete product from database.');
+    },
     addCustomer: (customer) => {
       const existing = findMatchingCustomer(state.customers, {
         name: customer.name,
@@ -588,10 +810,17 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         createdAt: new Date().toISOString(),
       };
       dispatch({ type: 'ADD_CUSTOMER', payload: created });
+      runDbSync(() => persistCustomerCreate(created), 'Could not save customer to database.');
       return created;
     },
-    updateCustomer: (customer) => dispatch({ type: 'UPDATE_CUSTOMER', payload: customer }),
-    deleteCustomer: (id) => dispatch({ type: 'DELETE_CUSTOMER', payload: id }),
+    updateCustomer: (customer) => {
+      dispatch({ type: 'UPDATE_CUSTOMER', payload: customer });
+      runDbSync(() => persistCustomerUpdate(customer), 'Could not update customer in database.');
+    },
+    deleteCustomer: (id) => {
+      dispatch({ type: 'DELETE_CUSTOMER', payload: id });
+      runDbSync(() => removeCustomerDb(id), 'Could not delete customer from database.');
+    },
     createBill: (payload) => {
       const normalizedPhone = normalizePhone(payload.customerPhone);
       const match = findMatchingCustomer(state.customers, {
@@ -622,7 +851,32 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
 
-      dispatch({ type: 'CREATE_BILL', payload });
+      const billId = payload.id || uid('bill');
+      dispatch({ type: 'CREATE_BILL', payload: { ...payload, id: billId } });
+      if (isBrowserOnline() && dbStatus?.connected) {
+        void persistBillAtomic({
+          id: billId,
+          customerId: payload.customerId,
+          customerName: payload.customerName,
+          customerPhone: normalizedPhone,
+          items: payload.items,
+          discount: payload.discount,
+          amountPaid: payload.amountPaid,
+          paymentMode: payload.paymentMode,
+          source: payload.source,
+          rawCommand: payload.rawCommand,
+          language: payload.language,
+        })
+          .then(async () => {
+            // Re-hydrate from DB so newly auto-registered customer IDs & bill numbers match exactly.
+            const remote = await fetchDbState();
+            hydrateFromDbResponse(remote);
+            setDbSyncError('');
+          })
+          .catch((err) => {
+            setDbSyncError(err instanceof Error ? err.message : 'Could not save bill to database.');
+          });
+      }
       return result;
     },
     recordLedgerEntry: (payload): RecordLedgerResult => {
@@ -643,6 +897,18 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         type: 'RECORD_LEDGER_ENTRY',
         payload: { ...payload, id: entryId, amount: safeAmount },
       });
+      runDbSync(
+        () =>
+          persistLedgerEntry({
+            id: entryId,
+            customerId: customer.id,
+            entryType: payload.entryType,
+            amount: safeAmount,
+            paymentMode: payload.paymentMode,
+            note: payload.note,
+          }),
+        'Could not save ledger entry to database.',
+      );
 
       if (payload.entryType !== 'payment') {
         return { saved: true, entryId, paymentAlert: null, spoken: false };
@@ -706,6 +972,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         preparedAt: new Date().toISOString(),
       };
       dispatch({ type: 'UPSERT_OFFER_SEND_LOG', payload: log });
+      runDbSync(() => persistOfferSendLog(log), 'Could not save offer tracking log.');
       return log;
     },
     markOfferWhatsAppOpened: (log, finalMessage): OfferSendLog => {
@@ -716,9 +983,16 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         openedAt: new Date().toISOString(),
       };
       dispatch({ type: 'UPSERT_OFFER_SEND_LOG', payload: updated });
+      runDbSync(() => persistOfferSendLog(updated), 'Could not update offer tracking log.');
       return updated;
     },
-    importState: (newState) => dispatch({ type: 'IMPORT_STATE', payload: newState }),
+    importState: (newState) => {
+      hadSavedLocalRef.current = true;
+      dispatch({ type: 'IMPORT_STATE', payload: newState });
+      if (dbStatus?.connected) {
+        setDbNeedsMigration(true);
+      }
+    },
     resetDemo: () => dispatch({ type: 'RESET_DEMO' }),
   };
 

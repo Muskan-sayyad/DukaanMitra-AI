@@ -12,6 +12,7 @@ import json
 import os
 import re
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -35,19 +36,41 @@ allowed_origins_raw = os.getenv(
 )
 ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
 
+try:
+    import db as db_mod
+    import routes_data
+except ImportError:
+    from server import db as db_mod  # type: ignore[no-redef]
+    from server import routes_data  # type: ignore[no-redef]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Idempotently create missing tables when DATABASE_URL is configured.
+    # Never fail startup so Gemini/Sarvam routes stay healthy even if DB is temporarily unreachable.
+    try:
+        db_mod.init_db()
+    except Exception:
+        pass
+    yield
+
+
 app = FastAPI(
     title="DukaanMitra AI Backend Proxy",
-    description="Secure local FastAPI proxy connecting DukaanMitra AI to Google Gemini.",
-    version="1.0.0",
+    description="Secure FastAPI backend connecting DukaanMitra AI to Google Gemini, Sarvam AI TTS, and Supabase PostgreSQL.",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+app.include_router(routes_data.router)
 
 
 def get_api_key() -> str:
