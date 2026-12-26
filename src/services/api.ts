@@ -10,6 +10,7 @@ import type {
   ShopState,
   SuggestOffersResponse,
 } from '../types/domain';
+import { buildApiUrl } from '../config/api';
 import { buildShopContextForAI, getCustomerBalance } from '../store/calculations';
 import { isBrowserOnline, OFFLINE_AI_MESSAGE } from '../utils/connectivity';
 import {
@@ -37,7 +38,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetch(buildApiUrl(url), {
       ...options,
       headers: {
         'Content-Type': 'application/json',
@@ -46,7 +47,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
     });
   } catch {
     throw new ApiError(
-      'Cannot reach the local FastAPI backend proxy (port 8000). Start it with uvicorn to enable live Gemini AI.',
+      'Cannot reach the AI backend service. Please verify the backend is running and accessible, then try again.',
       0,
       'BACKEND_OFFLINE',
     );

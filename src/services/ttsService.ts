@@ -1,3 +1,4 @@
+import { buildApiUrl } from '../config/api';
 import type { LangCode, VoiceLangCode } from '../types/domain';
 import { isBrowserOnline } from '../utils/connectivity';
 
@@ -300,7 +301,7 @@ export function getVoiceAvailability(lang: TtsLangInput): VoiceAvailability {
 export async function checkTeluguTtsStatus(): Promise<TeluguTtsBackendStatus | null> {
   if (!isBrowserOnline()) return null;
   try {
-    const response = await fetch('/api/tts/status');
+    const response = await fetch(buildApiUrl('/api/tts/status'));
     if (!response.ok) return null;
     return (await response.json()) as TeluguTtsBackendStatus;
   } catch {
@@ -364,7 +365,7 @@ async function playTeluguSarvamFallback(
 
   let response: Response;
   try {
-    response = await fetch('/api/tts/telugu', {
+    response = await fetch(buildApiUrl('/api/tts/telugu'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: trimmed }),
