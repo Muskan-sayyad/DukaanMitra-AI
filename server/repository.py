@@ -108,6 +108,12 @@ def _find_customer_match(
     phone: str | None = None,
     exclude_id: str | None = None,
 ) -> CustomerRow | None:
+    """Strict customer matching (never partial/fuzzy):
+    1. Exact explicit customer_id match.
+    2. If a valid 10-digit phone is provided: match ONLY by exact normalized phone.
+       If no match, return None (NEVER fall through to name — same name + different phone stays separate).
+    3. If NO phone is provided: match ONLY by exact normalized full name, and only when unambiguous (1 match).
+    """
     if customer_id and customer_id != exclude_id:
         found = session.get(CustomerRow, customer_id)
         if found:
@@ -118,9 +124,7 @@ def _find_customer_match(
         stmt = select(CustomerRow).where(CustomerRow.phone == norm_phone)
         if exclude_id:
             stmt = stmt.where(CustomerRow.id != exclude_id)
-        found = session.execute(stmt).scalar_one_or_none()
-        if found:
-            return found
+        return session.execute(stmt).scalar_one_or_none()
 
     if name and not is_walk_in_name(name):
         target = normalize_name(name)
@@ -128,9 +132,9 @@ def _find_customer_match(
             stmt = select(CustomerRow)
             if exclude_id:
                 stmt = stmt.where(CustomerRow.id != exclude_id)
-            for row in session.execute(stmt).scalars():
-                if normalize_name(row.name) == target:
-                    return row
+            matches = [row for row in session.execute(stmt).scalars() if normalize_name(row.name) == target]
+            if len(matches) == 1:
+                return matches[0]
 
     return None
 
@@ -528,9 +532,6 @@ def create_bill_atomic(session: Session, payload: dict[str, Any]) -> dict[str, A
         resolved_customer_id = existing.id
         resolved_customer_name = existing.name
         customer_status = "matched"
-        if not normalize_phone(existing.phone) and norm_phone:
-            existing.phone = norm_phone
-            existing.updated_at = now
     elif not is_walk_in_name(payload.get("customerName")):
         created_customer = CustomerRow(
             id=_uid("cust"),

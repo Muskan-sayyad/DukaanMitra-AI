@@ -222,12 +222,6 @@ export function shopReducer(state: ShopState, action: ShopAction): ShopState {
       if (existingMatch) {
         resolvedCustomerId = existingMatch.customer.id;
         resolvedCustomerName = existingMatch.customer.name;
-        // If matched customer had no phone yet and a valid 10-digit phone was provided, save it.
-        if (!normalizePhone(existingMatch.customer.phone) && normalizedPhone) {
-          updatedCustomers = state.customers.map((c) =>
-            c.id === existingMatch.customer.id ? { ...c, phone: normalizedPhone } : c,
-          );
-        }
       } else if (!isWalkInName(customerName)) {
         const newCustomer: Customer = {
           id: uid('cust'),

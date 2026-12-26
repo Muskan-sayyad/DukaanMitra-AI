@@ -22,9 +22,11 @@ import { useShop } from '../store/ShopContext';
 import type { LangCode, PaymentMode, VoiceLangCode } from '../types/domain';
 import { OFFLINE_AI_MESSAGE } from '../utils/connectivity';
 import {
+  findExactNameMatches,
   findMatchingCustomer,
   findSimilarCustomerCandidates,
   isWalkInName,
+  normalizeCustomerName,
   normalizePhone,
 } from '../utils/customerMatcher';
 
@@ -169,12 +171,30 @@ export const VoiceBillPage: React.FC = () => {
         ledger: state.ledger,
       });
 
-      const directMatch = findMatchingCustomer(state.customers, {
-        customerId: parsed.matchedCustomerId || null,
-        name: parsed.customerName || null,
-      });
+      // Guard against fuzzy AI ID matches (e.g. AI returning "Hari" ID when user said "Harish").
+      const aiCandidate = parsed.matchedCustomerId
+        ? state.customers.find((c) => c.id === parsed.matchedCustomerId) ?? null
+        : null;
+      const aiIdMatchesExactName =
+        aiCandidate !== null &&
+        (!parsed.customerName.trim() ||
+          normalizeCustomerName(aiCandidate.name) === normalizeCustomerName(parsed.customerName));
+      const exactNameCandidates = findExactNameMatches(state.customers, parsed.customerName || null);
 
-      if (directMatch) {
+      const directMatch = aiIdMatchesExactName && aiCandidate
+        ? { customer: aiCandidate, matchedBy: 'id' as const }
+        : findMatchingCustomer(state.customers, {
+            name: parsed.customerName || null,
+          });
+
+      if (exactNameCandidates.length > 1 && !directMatch) {
+        setCustomerId(NEW_CUSTOMER_VALUE);
+        setNewCustomerName(parsed.customerName.trim());
+        setNewCustomerPhone('');
+        setCustomerMatchNote(
+          `Multiple existing customers share the name "${parsed.customerName.trim()}". Please select the right customer below or enter a phone number to register a new one.`,
+        );
+      } else if (directMatch) {
         setCustomerId(directMatch.customer.id);
         setNewCustomerName('');
         setNewCustomerPhone('');
@@ -279,8 +299,13 @@ export const VoiceBillPage: React.FC = () => {
       })
     : null;
 
+  const ambiguousExactNameMatches =
+    isNewCustomerMode && !normalizePhone(newCustomerPhone) && !newCustomerExistingMatch
+      ? findExactNameMatches(state.customers, newCustomerName)
+      : [];
+
   const similarCandidates =
-    isNewCustomerMode && !newCustomerExistingMatch
+    isNewCustomerMode && !newCustomerExistingMatch && ambiguousExactNameMatches.length === 0
       ? findSimilarCustomerCandidates(state.customers, newCustomerName)
       : [];
 
@@ -654,6 +679,35 @@ export const VoiceBillPage: React.FC = () => {
                     >
                       Use Existing
                     </button>
+                  </div>
+                )}
+
+                {ambiguousExactNameMatches.length > 1 && (
+                  <div className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <div className="font-semibold">
+                      Multiple existing customers match &ldquo;{newCustomerName.trim()}&rdquo; —
+                      select the right customer or enter a phone number to add a new one:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ambiguousExactNameMatches.map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => {
+                            setCustomerId(cand.id);
+                            setNewCustomerName('');
+                            setNewCustomerPhone('');
+                            setCustomerMatchNote(
+                              `Selected existing customer: ${cand.name}${cand.phone ? ` (${cand.phone})` : ''}.`,
+                            );
+                          }}
+                          className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+                        >
+                          {cand.name}
+                          {cand.phone ? ` • ${cand.phone}` : ''}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 

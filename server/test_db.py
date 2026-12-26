@@ -432,3 +432,77 @@ def test_sanitize_db_error_and_status_redact_secrets(monkeypatch: pytest.MonkeyP
     assert "PassPart" not in str(at_summary)
     assert any("unencoded '@'" in w for w in at_summary["warnings"])
 
+
+def test_strict_customer_matching_hari_vs_harish_and_phone_rules(temp_db):
+    from main import CustomerInput, validate_ai_customer_match
+
+    # 1. Create Hari and Ravi
+    c_hari = client.post(
+        "/api/db/customers",
+        json={"id": "c-hari", "name": "Hari", "phone": "9848011111", "preferredLanguage": "te"},
+    )
+    assert c_hari.status_code == 200 and c_hari.json()["created"] is True
+
+    c_ravi = client.post(
+        "/api/db/customers",
+        json={"id": "c-ravi", "name": "Ravi", "phone": "9848022222", "preferredLanguage": "en"},
+    )
+    assert c_ravi.status_code == 200 and c_ravi.json()["created"] is True
+
+    # 2. Hari vs Harish -> separate customers
+    c_harish = client.post(
+        "/api/db/customers",
+        json={"id": "c-harish", "name": "Harish", "phone": "9848033333", "preferredLanguage": "te"},
+    )
+    assert c_harish.status_code == 200 and c_harish.json()["created"] is True
+    assert c_harish.json()["customer"]["id"] != "c-hari"
+
+    # 3. Ravi vs Ravinder -> separate customers
+    c_ravinder = client.post(
+        "/api/db/customers",
+        json={"id": "c-ravinder", "name": "Ravinder", "phone": "9848044444", "preferredLanguage": "hi"},
+    )
+    assert c_ravinder.status_code == 200 and c_ravinder.json()["created"] is True
+    assert c_ravinder.json()["customer"]["id"] != "c-ravi"
+
+    # 4. Same name + DIFFERENT phone -> separate customer (must NOT merge!)
+    c_hari_2 = client.post(
+        "/api/db/customers",
+        json={"id": "c-hari-2", "name": "Hari", "phone": "9848055555", "preferredLanguage": "te"},
+    )
+    assert c_hari_2.status_code == 200 and c_hari_2.json()["created"] is True
+    assert c_hari_2.json()["customer"]["id"] != "c-hari"
+
+    # 5. Same name + same phone with different formatting -> SAME customer
+    c_hari_fmt = client.post(
+        "/api/db/customers",
+        json={"name": "Hari", "phone": "+91 98480-11111", "preferredLanguage": "te"},
+    )
+    assert c_hari_fmt.status_code == 200 and c_hari_fmt.json()["created"] is False
+    assert c_hari_fmt.json()["customer"]["id"] == "c-hari"
+
+    # 6. Gemini fuzzy match guard: AI returns 'c-hari' for spoken 'Harish' -> REJECTED!
+    roster = [
+        CustomerInput(id="c-hari", name="Hari", phone="9848011111", balance=0),
+        CustomerInput(id="c-hari-2", name="Hari", phone="9848055555", balance=0),
+        CustomerInput(id="c-ravi", name="Ravi", phone="9848022222", balance=0),
+    ]
+    mid, mname = validate_ai_customer_match("Harish ki 2 kg rice", "Harish", "c-hari", roster)
+    assert mid == "" and mname == "Harish"
+
+    mid2, mname2 = validate_ai_customer_match("Ravinder ko 1 kg sugar", "Ravinder", "c-ravi", roster)
+    assert mid2 == "" and mname2 == "Ravinder"
+
+    # Ambiguous exact name without phone -> rejected so shopkeeper chooses
+    mid3, mname3 = validate_ai_customer_match("Hari ki 1 kg dal", "Hari", "c-hari", roster)
+    assert mid3 == "" and mname3 == "Hari"
+
+    # Exact phone in transcript matching another customer wins deterministically
+    mid4, mname4 = validate_ai_customer_match("Hari 98480-55555 1 kg dal", "Hari", "c-hari", roster)
+    assert mid4 == "c-hari-2" and mname4 == "Hari"
+
+    # Different phone in transcript -> never falls through to name match
+    mid5, mname5 = validate_ai_customer_match("Hari 99999-88888 1 kg dal", "Hari", "c-hari", roster)
+    assert mid5 == "" and mname5 == "Hari"
+
+

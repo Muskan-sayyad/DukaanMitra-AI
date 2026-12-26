@@ -39,9 +39,11 @@ ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_raw.split(",") if o.strip(
 
 try:
     import db as db_mod
+    import repository as repo_mod
     import routes_data
 except ImportError:
     from server import db as db_mod  # type: ignore[no-redef]
+    from server import repository as repo_mod  # type: ignore[no-redef]
     from server import routes_data  # type: ignore[no-redef]
 
 
@@ -674,6 +676,53 @@ async def health() -> dict[str, Any]:
     }
 
 
+_INDIAN_PHONE_RE = re.compile(r"(?:\+?91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b")
+
+
+def validate_ai_customer_match(
+    transcript: str,
+    spoken_name: str,
+    matched_cid: str,
+    customers: list[CustomerInput],
+) -> tuple[str, str]:
+    """Deterministically validate Gemini's customer match — never allow partial/fuzzy hijacking.
+
+    Rules:
+    1. If a 10-digit phone number appears in the transcript, match ONLY by exact normalized phone.
+       Never fall through to name matching if that phone is not registered.
+    2. Otherwise, accept matched_cid ONLY when exact normalized full names match and are unambiguous.
+    3. Never overwrite spoken_name with a different customer's name (e.g. 'Harish' -> 'Hari').
+    """
+    clean_spoken = spoken_name.strip()
+    phone_match = _INDIAN_PHONE_RE.search(transcript or "")
+    if phone_match:
+        norm_phone = repo_mod.normalize_phone(phone_match.group(0))
+        if norm_phone:
+            by_phone = [c for c in customers if repo_mod.normalize_phone(c.phone) == norm_phone]
+            if len(by_phone) == 1:
+                return by_phone[0].id, by_phone[0].name
+            return "", clean_spoken
+
+    customers_by_id = {c.id: c for c in customers}
+    norm_spoken = repo_mod.normalize_name(clean_spoken)
+
+    if matched_cid in customers_by_id:
+        cand = customers_by_id[matched_cid]
+        norm_cand = repo_mod.normalize_name(cand.name)
+        exact_matches = [c for c in customers if repo_mod.normalize_name(c.name) == norm_cand]
+        if norm_spoken and norm_spoken == norm_cand and len(exact_matches) == 1:
+            return cand.id, cand.name
+        # Fuzzy/partial mismatch (e.g. 'Harish' vs 'Hari') or ambiguous duplicate name — preserve spoken name.
+        return "", clean_spoken
+
+    if clean_spoken and not repo_mod.is_walk_in_name(clean_spoken) and norm_spoken:
+        exact_matches = [c for c in customers if repo_mod.normalize_name(c.name) == norm_spoken]
+        if len(exact_matches) == 1:
+            return exact_matches[0].id, exact_matches[0].name
+
+    return "", clean_spoken
+
+
 @app.post("/api/ai/parse-bill")
 async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
     catalog_summary = [
@@ -706,6 +755,10 @@ async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
         "- If spoken unit is ml (e.g. 500ml) and catalog unit is 'L', convert quantity to 0.5.\n"
         "- Detect paymentMode: 'credit' if words like udhaar/udhar/khata/baaki/baki/credit/ఖాతా/అప్పు/బాకీ appear; "
         "'upi' if PhonePe/GPay/Paytm/UPI/online; 'cash' if cash/nagad/డబ్బులు; 'split' if partial cash + credit.\n"
+        "- Customer matching MUST be exact — NEVER fuzzy or partial:\n"
+        "  * Set matchedCustomerId ONLY on an exact normalized 10-digit phone match OR an exact full-name match (ignoring honorifics like Sri/Mr/Ji/Garu).\n"
+        "  * NEVER match similar or prefix names such as 'Hari' to 'Harish' or 'Ravi' to 'Ravinder'.\n"
+        "  * When the customer is new, uncertain, or ambiguous, set matchedCustomerId to '' and preserve the exact spoken customerName verbatim.\n"
         "- If an item is not found in the catalog, still include it with productId '' and add a warning.\n"
         "- Always respond with accurate numeric quantities. Never invent product IDs."
     )
@@ -753,14 +806,13 @@ async def parse_bill(req: ParseBillRequest) -> dict[str, Any]:
 
     # Enrich matched products and customers with authoritative server-verified catalog prices.
     products_by_id = {p.id: p for p in req.products}
-    customers_by_id = {c.id: c for c in req.customers}
 
-    matched_cid = str(result.get("matchedCustomerId", "") or "").strip()
-    customer_name = str(result.get("customerName", "") or "").strip()
-    if matched_cid in customers_by_id:
-        customer_name = customers_by_id[matched_cid].name
-    else:
-        matched_cid = ""
+    matched_cid, customer_name = validate_ai_customer_match(
+        transcript=req.transcript,
+        spoken_name=str(result.get("customerName", "") or "").strip(),
+        matched_cid=str(result.get("matchedCustomerId", "") or "").strip(),
+        customers=req.customers,
+    )
 
     normalized_items = []
     warnings = [str(w) for w in result.get("warnings", []) if str(w).strip()]

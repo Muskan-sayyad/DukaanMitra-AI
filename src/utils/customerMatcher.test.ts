@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Customer } from '../types/domain';
 import {
+  findExactNameMatches,
   findMatchingCustomer,
   findSimilarCustomerCandidates,
   isWalkInName,
@@ -82,5 +83,80 @@ describe('customerMatcher', () => {
     // Similar candidates are available strictly for UI warnings, never auto-merge
     const similar = findSimilarCustomerCandidates(SAMPLE_CUSTOMERS, 'Suresh');
     expect(similar.map((c) => c.id)).toEqual(['c2', 'c3']);
+  });
+
+  it('keeps Hari vs Harish and Ravi vs Ravinder as completely different customers', () => {
+    const customers: Customer[] = [
+      {
+        id: 'c-hari',
+        name: 'Hari',
+        phone: '9848011111',
+        preferredLanguage: 'te',
+        creditLimit: 3000,
+        createdAt: '2026-12-01T10:00:00Z',
+      },
+      {
+        id: 'c-ravi',
+        name: 'Ravi',
+        phone: '9848022222',
+        preferredLanguage: 'en',
+        creditLimit: 3000,
+        createdAt: '2026-12-01T10:00:00Z',
+      },
+    ];
+
+    expect(findMatchingCustomer(customers, { name: 'Harish' })).toBeNull();
+    expect(findMatchingCustomer(customers, { name: 'Harish', phone: '9848099999' })).toBeNull();
+    expect(findMatchingCustomer(customers, { name: 'Ravinder' })).toBeNull();
+    expect(findMatchingCustomer(customers, { name: 'Ravinder', phone: '9848088888' })).toBeNull();
+  });
+
+  it('handles same name + same/different phone and formatting rules strictly', () => {
+    const customers: Customer[] = [
+      {
+        id: 'c-hari-1',
+        name: 'Hari',
+        phone: '9848011111',
+        preferredLanguage: 'te',
+        creditLimit: 3000,
+        createdAt: '2026-12-01T10:00:00Z',
+      },
+    ];
+
+    // Same name + same normalized phone -> same customer
+    expect(
+      findMatchingCustomer(customers, { name: 'Hari', phone: '9848011111' }),
+    ).toMatchObject({ customer: { id: 'c-hari-1' }, matchedBy: 'phone' });
+
+    // Same phone with different formatting -> same customer
+    expect(
+      findMatchingCustomer(customers, { name: 'Hari', phone: '+91 98480-11111' }),
+    ).toMatchObject({ customer: { id: 'c-hari-1' }, matchedBy: 'phone' });
+    expect(
+      findMatchingCustomer(customers, { name: 'Hari', phone: '09848011111' }),
+    ).toMatchObject({ customer: { id: 'c-hari-1' }, matchedBy: 'phone' });
+
+    // Same name + DIFFERENT phone -> DIFFERENT customer (must NOT merge!)
+    expect(
+      findMatchingCustomer(customers, { name: 'Hari', phone: '9848022222' }),
+    ).toBeNull();
+
+    // Ambiguous exact name matches without phone -> return null so UI asks shopkeeper
+    const ambiguous = [
+      ...customers,
+      {
+        id: 'c-hari-2',
+        name: 'Hari',
+        phone: '9848022222',
+        preferredLanguage: 'te' as const,
+        creditLimit: 3000,
+        createdAt: '2026-12-02T10:00:00Z',
+      },
+    ];
+    expect(findMatchingCustomer(ambiguous, { name: 'Hari' })).toBeNull();
+    expect(findExactNameMatches(ambiguous, 'Hari').map((c) => c.id)).toEqual([
+      'c-hari-1',
+      'c-hari-2',
+    ]);
   });
 });

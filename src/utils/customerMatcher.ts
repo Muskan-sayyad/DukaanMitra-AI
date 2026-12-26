@@ -97,10 +97,30 @@ export interface CustomerMatchResult {
 }
 
 /**
- * Deterministically matches an existing customer WITHOUT fuzzy/partial auto-merging:
- * 1. Exact ID match
- * 2. Exact normalized 10-digit phone number match
- * 3. Exact normalized full name match (honorifics ignored)
+ * Returns all customers with an exact normalized full-name match (never partial/fuzzy).
+ */
+export function findExactNameMatches(
+  customers: Customer[],
+  name?: string | null,
+  options?: { excludeId?: string },
+): Customer[] {
+  if (!name || isWalkInName(name)) return [];
+  const normalizedName = normalizeCustomerName(name);
+  if (!normalizedName) return [];
+  const pool = options?.excludeId
+    ? customers.filter((c) => c.id !== options.excludeId)
+    : customers;
+  return pool.filter((c) => normalizeCustomerName(c.name) === normalizedName);
+}
+
+/**
+ * Deterministically matches an existing customer WITHOUT partial/fuzzy auto-merging:
+ * 1. Exact ID match (explicitly selected by the shopkeeper)
+ * 2. If a valid 10-digit phone number is provided: match ONLY by exact normalized phone.
+ *    If no customer has that exact phone, return null (NEVER fall through to name matching —
+ *    same name + different phone must remain separate customers).
+ * 3. If NO phone number is provided: match ONLY by exact normalized full name (honorifics ignored),
+ *    and ONLY when exactly one customer matches (ambiguous matches return null so UI asks the user).
  */
 export function findMatchingCustomer(
   customers: Customer[],
@@ -124,19 +144,12 @@ export function findMatchingCustomer(
       const existingPhone = normalizePhone(c.phone);
       return existingPhone.length === 10 && existingPhone === normalizedPhone;
     });
-    if (byPhone) {
-      return { customer: byPhone, matchedBy: 'phone' };
-    }
+    return byPhone ? { customer: byPhone, matchedBy: 'phone' } : null;
   }
 
-  if (query.name && !isWalkInName(query.name)) {
-    const normalizedName = normalizeCustomerName(query.name);
-    if (normalizedName) {
-      const byName = pool.find((c) => normalizeCustomerName(c.name) === normalizedName);
-      if (byName) {
-        return { customer: byName, matchedBy: 'name' };
-      }
-    }
+  const exactNameMatches = findExactNameMatches(pool, query.name);
+  if (exactNameMatches.length === 1) {
+    return { customer: exactNameMatches[0], matchedBy: 'name' };
   }
 
   return null;

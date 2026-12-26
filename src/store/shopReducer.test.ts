@@ -122,7 +122,7 @@ describe('shopReducer customer registration & billing consistency', () => {
     expect(nextByPhone.bills[0].customerId).toBe(raju.id);
   });
 
-  it('prevents duplicate customers in ADD_CUSTOMER', () => {
+  it('prevents duplicates by phone or exact name without phone, while allowing same name with different phone', () => {
     const initial = createSeedState();
     const existing = initial.customers[0];
 
@@ -139,18 +139,33 @@ describe('shopReducer customer registration & billing consistency', () => {
     });
     expect(dupByPhone.customers.length).toBe(initial.customers.length);
 
-    const dupByName = shopReducer(initial, {
+    // Same name + NO phone -> matched by exact normalized full name, not duplicated
+    const dupByNameNoPhone = shopReducer(initial, {
       type: 'ADD_CUSTOMER',
       payload: {
         id: 'cust-dup-2',
         name: `${existing.name} Ji`,
+        phone: '',
+        preferredLanguage: 'hi',
+        creditLimit: 2000,
+        createdAt: new Date().toISOString(),
+      },
+    });
+    expect(dupByNameNoPhone.customers.length).toBe(initial.customers.length);
+
+    // Same name + DIFFERENT phone -> DIFFERENT person, must NOT merge!
+    const sameNameDifferentPhone = shopReducer(initial, {
+      type: 'ADD_CUSTOMER',
+      payload: {
+        id: 'cust-diff-phone',
+        name: existing.name,
         phone: '9090909090',
         preferredLanguage: 'hi',
         creditLimit: 2000,
         createdAt: new Date().toISOString(),
       },
     });
-    expect(dupByName.customers.length).toBe(initial.customers.length);
+    expect(sameNameDifferentPhone.customers.length).toBe(initial.customers.length + 1);
   });
 
   it('does not auto-register walk-in customers', () => {
