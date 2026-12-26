@@ -42,12 +42,18 @@ import {
 import { getCustomerBalance, roundMoney } from './calculations';
 import {
   clearShopState,
-  countUnsyncedNonSeedRecords,
   hasSavedLocalState,
   loadShopState,
+  mergeRemoteWithUnsyncedLocal,
   saveLocalBackupIfAbsent,
   saveShopState,
+  type UnsyncedBreakdown,
 } from './persistence';
+import {
+  enqueuePendingWrite,
+  flushPendingWrites,
+  type PendingDbWrite,
+} from './pendingWriteQueue';
 import type {
   AiHealthStatus,
   Bill,
@@ -371,6 +377,8 @@ interface ShopContextValue {
   dbSyncError: string;
   dbNeedsMigration: boolean;
   dbLocalPendingCount: number;
+  dbPendingBreakdown: UnsyncedBreakdown | null;
+  dbLastSyncedAt: string | null;
   refreshDbState: () => Promise<void>;
   migrateLocalToDb: () => Promise<DbMigrateResult>;
   saveGeneratedOffers: (offers: SmartOffer[], language: LangCode) => Promise<void>;
@@ -429,9 +437,18 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [dbSyncError, setDbSyncError] = useState<string>('');
   const [dbNeedsMigration, setDbNeedsMigration] = useState<boolean>(false);
   const [dbLocalPendingCount, setDbLocalPendingCount] = useState<number>(0);
+  const [dbPendingBreakdown, setDbPendingBreakdown] = useState<UnsyncedBreakdown | null>(null);
+  const [dbLastSyncedAt, setDbLastSyncedAt] = useState<string | null>(null);
   // Captured before the first saveShopState() effect so we know whether this browser
   // already had real saved localStorage data vs. fresh default seed data.
   const hadSavedLocalRef = useRef<boolean>(hasSavedLocalState());
+  const latestStateRef = useRef<ShopState>(state);
+  const pendingDbWritesRef = useRef<PendingDbWrite[]>([]);
+  const syncInFlightRef = useRef<boolean>(false);
+  const lastDbSyncAtRef = useRef<number>(0);
+  const flushingQueueRef = useRef<boolean>(false);
+
+  latestStateRef.current = state;
   const [lastAnnouncement, setLastAnnouncement] = useState<TtsAnnouncement | null>(null);
   // Session-only payment alerts: never persisted or replayed on page refresh.
   const [paymentNotifications, setPaymentNotifications] = useState<PaymentAlert[]>([]);
@@ -578,39 +595,57 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [isOnline, refreshAiHealth]);
 
   const hydrateFromDbResponse = useCallback(
-    (
-      remote: Awaited<ReturnType<typeof fetchDbState>>,
-      options?: { preserveLocalIfUnsynced?: boolean },
-    ) => {
+    (remote: Awaited<ReturnType<typeof fetchDbState>>) => {
+      const currentLocal = latestStateRef.current;
       if (!remote.hasData) {
         setDbNeedsMigration(true);
+        setDbPendingBreakdown(null);
         setDbLocalPendingCount(
-          state.customers.length +
-            state.products.length +
-            state.bills.length +
-            state.ledger.length +
-            (state.offerSendLogs?.length ?? 0) +
-            (state.savedOffers?.length ?? 0),
+          currentLocal.customers.length +
+            currentLocal.products.length +
+            currentLocal.bills.length +
+            currentLocal.ledger.length +
+            (currentLocal.offerSendLogs?.length ?? 0) +
+            (currentLocal.savedOffers?.length ?? 0),
         );
         return;
       }
 
-      if (options?.preserveLocalIfUnsynced && hadSavedLocalRef.current) {
-        const pending = countUnsyncedNonSeedRecords(state, remote);
-        if (pending > 0) {
-          saveLocalBackupIfAbsent(state);
+      if (hadSavedLocalRef.current) {
+        // Non-destructive cloud-first merge:
+        // - Loads ALL cloud records immediately (Chrome & Firefox stay in sync).
+        // - Drops demo seed records missing from Supabase.
+        // - Keeps genuine unsynced non-seed local records untouched alongside cloud data.
+        const { state: mergedState, breakdown } = mergeRemoteWithUnsyncedLocal(
+          currentLocal,
+          remote,
+        );
+        if (breakdown.total > 0) {
+          saveLocalBackupIfAbsent(currentLocal);
           setDbNeedsMigration(true);
-          setDbLocalPendingCount(pending);
-          return;
+          setDbLocalPendingCount(breakdown.total);
+          setDbPendingBreakdown(breakdown);
+        } else {
+          setDbNeedsMigration(false);
+          setDbLocalPendingCount(0);
+          setDbPendingBreakdown(null);
         }
+        setDbLastSyncedAt(new Date().toISOString());
+        lastDbSyncAtRef.current = Date.now();
+        dispatch({ type: 'IMPORT_STATE', payload: mergedState });
+        return;
       }
 
+      // Fresh browser (no prior localStorage): load exact Supabase state (no demo seed).
       setDbNeedsMigration(false);
       setDbLocalPendingCount(0);
+      setDbPendingBreakdown(null);
+      setDbLastSyncedAt(new Date().toISOString());
+      lastDbSyncAtRef.current = Date.now();
       dispatch({
         type: 'IMPORT_STATE',
         payload: {
-          settings: remote.settings ?? state.settings,
+          settings: remote.settings ?? currentLocal.settings,
           products: remote.products,
           customers: remote.customers,
           bills: remote.bills,
@@ -621,24 +656,57 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
       });
     },
-    [state],
+    [],
   );
+
+  const flushQueuedDbWrites = useCallback(async () => {
+    if (flushingQueueRef.current || !isBrowserOnline()) return;
+    if (pendingDbWritesRef.current.length === 0) return;
+
+    flushingQueueRef.current = true;
+    const toFlush = pendingDbWritesRef.current;
+    pendingDbWritesRef.current = [];
+    try {
+      const result = await flushPendingWrites(toFlush);
+      if (result.failed.length > 0) {
+        pendingDbWritesRef.current = [...result.failed, ...pendingDbWritesRef.current];
+        setDbSyncError(result.lastError || 'Some local changes could not sync yet.');
+      } else {
+        setDbSyncError('');
+      }
+      if (result.flushed > 0) {
+        const remote = await fetchDbState();
+        hydrateFromDbResponse(remote);
+      }
+    } catch (err) {
+      pendingDbWritesRef.current = [...toFlush, ...pendingDbWritesRef.current];
+      setDbSyncError(err instanceof Error ? err.message : 'Could not flush queued database writes.');
+    } finally {
+      flushingQueueRef.current = false;
+    }
+  }, [hydrateFromDbResponse]);
 
   const refreshDbState = useCallback(async () => {
     if (!isBrowserOnline()) {
       setDbStatus(null);
       setDbNeedsMigration(false);
       setDbLocalPendingCount(0);
+      setDbPendingBreakdown(null);
       return;
     }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     setDbSyncing(true);
     setDbSyncError('');
     try {
       const status = await checkDbStatus();
       setDbStatus(status);
       if (status.configured && status.connected) {
+        if (pendingDbWritesRef.current.length > 0) {
+          await flushQueuedDbWrites();
+        }
         const remote = await fetchDbState();
-        hydrateFromDbResponse(remote, { preserveLocalIfUnsynced: true });
+        hydrateFromDbResponse(remote);
       }
     } catch (err) {
       setDbStatus({
@@ -648,9 +716,10 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         message: err instanceof Error ? err.message : 'Database temporarily unreachable.',
       });
     } finally {
+      syncInFlightRef.current = false;
       setDbSyncing(false);
     }
-  }, [hydrateFromDbResponse]);
+  }, [flushQueuedDbWrites, hydrateFromDbResponse]);
 
   useEffect(() => {
     if (isOnline) {
@@ -660,30 +729,68 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOnline]);
 
+  // Flush any writes queued during Render cold-start once DB connectivity is confirmed.
+  useEffect(() => {
+    if (isOnline && dbStatus?.connected && pendingDbWritesRef.current.length > 0) {
+      void flushQueuedDbWrites();
+    }
+  }, [dbStatus?.connected, flushQueuedDbWrites, isOnline]);
+
+  // Automatically refresh cloud data when switching back to this browser tab (throttled).
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isBrowserOnline() || syncInFlightRef.current) return;
+      if (Date.now() - lastDbSyncAtRef.current < 5000) return;
+      void refreshDbState();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [refreshDbState]);
+
   const runDbSync = useCallback(
-    (task: () => Promise<unknown>, fallbackMessage: string) => {
-      if (!isBrowserOnline() || !dbStatus?.connected) return;
+    (
+      task: () => Promise<unknown>,
+      fallbackMessage: string,
+      options?: { queueId?: string; requiresRehydrate?: boolean },
+    ) => {
+      if (!isBrowserOnline()) return;
+      if (!dbStatus?.connected) {
+        // Queue writes performed before DB status is ready (e.g., during Render cold start).
+        const queueId = options?.queueId ?? uid('sync');
+        pendingDbWritesRef.current = enqueuePendingWrite(pendingDbWritesRef.current, {
+          id: queueId,
+          task,
+          fallbackMessage,
+          requiresRehydrate: options?.requiresRehydrate,
+        });
+        return;
+      }
       void task()
-        .then(() => {
+        .then(async () => {
           setDbSyncError('');
+          if (options?.requiresRehydrate) {
+            const remote = await fetchDbState();
+            hydrateFromDbResponse(remote);
+          }
         })
         .catch((err) => {
           setDbSyncError(err instanceof Error ? err.message : fallbackMessage);
         });
     },
-    [dbStatus?.connected],
+    [dbStatus?.connected, hydrateFromDbResponse],
   );
 
   const migrateLocalToDb = useCallback(async (): Promise<DbMigrateResult> => {
     setDbSyncing(true);
     setDbSyncError('');
     try {
-      saveLocalBackupIfAbsent(state);
-      const result = await migrateLocalSnapshot(state);
+      saveLocalBackupIfAbsent(latestStateRef.current);
+      const result = await migrateLocalSnapshot(latestStateRef.current);
       const remote = await fetchDbState();
       hydrateFromDbResponse(remote);
-      setDbNeedsMigration(false);
-      setDbLocalPendingCount(0);
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to migrate local data to database.';
@@ -692,12 +799,21 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setDbSyncing(false);
     }
-  }, [hydrateFromDbResponse, state]);
+  }, [hydrateFromDbResponse]);
 
   const saveGeneratedOffers = useCallback(
     async (offers: SmartOffer[], language: LangCode) => {
       dispatch({ type: 'SET_SAVED_OFFERS', payload: offers });
-      if (!isBrowserOnline() || !dbStatus?.connected) return;
+      if (!isBrowserOnline()) return;
+      if (!dbStatus?.connected) {
+        pendingDbWritesRef.current = enqueuePendingWrite(pendingDbWritesRef.current, {
+          id: 'saved-offers',
+          task: () => persistOffers(offers, language),
+          fallbackMessage: 'Could not save offers to database.',
+          requiresRehydrate: true,
+        });
+        return;
+      }
       try {
         const res = await persistOffers(offers, language);
         dispatch({ type: 'SET_SAVED_OFFERS', payload: res.offers });
@@ -728,7 +844,9 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
       type: 'UPDATE_SETTINGS',
       payload: patch,
     });
-    runDbSync(() => persistSettings(patch), 'Could not sync language setting to database.');
+    runDbSync(() => persistSettings(patch), 'Could not sync language setting to database.', {
+      queueId: 'settings-lang',
+    });
   };
 
   const replayPaymentNotification = useCallback(
@@ -762,6 +880,8 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     dbSyncError,
     dbNeedsMigration,
     dbLocalPendingCount,
+    dbPendingBreakdown,
+    dbLastSyncedAt,
     refreshDbState,
     migrateLocalToDb,
     saveGeneratedOffers,
@@ -779,20 +899,28 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
     clearPaymentNotificationHistory,
     updateSettings: (patch) => {
       dispatch({ type: 'UPDATE_SETTINGS', payload: patch });
-      runDbSync(() => persistSettings(patch), 'Could not save settings to database.');
+      runDbSync(() => persistSettings(patch), 'Could not save settings to database.', {
+        queueId: 'settings-patch',
+      });
     },
     addProduct: (product) => {
       const created: Product = { ...product, id: uid('prod') };
       dispatch({ type: 'ADD_PRODUCT', payload: created });
-      runDbSync(() => persistProduct(created), 'Could not save product to database.');
+      runDbSync(() => persistProduct(created), 'Could not save product to database.', {
+        queueId: `product-${created.id}`,
+      });
     },
     updateProduct: (product) => {
       dispatch({ type: 'UPDATE_PRODUCT', payload: product });
-      runDbSync(() => persistProduct(product), 'Could not update product in database.');
+      runDbSync(() => persistProduct(product), 'Could not update product in database.', {
+        queueId: `product-${product.id}`,
+      });
     },
     deleteProduct: (id) => {
       dispatch({ type: 'DELETE_PRODUCT', payload: id });
-      runDbSync(() => removeProductDb(id), 'Could not delete product from database.');
+      runDbSync(() => removeProductDb(id), 'Could not delete product from database.', {
+        queueId: `product-del-${id}`,
+      });
     },
     addCustomer: (customer) => {
       const existing = findMatchingCustomer(state.customers, {
@@ -810,16 +938,22 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         createdAt: new Date().toISOString(),
       };
       dispatch({ type: 'ADD_CUSTOMER', payload: created });
-      runDbSync(() => persistCustomerCreate(created), 'Could not save customer to database.');
+      runDbSync(() => persistCustomerCreate(created), 'Could not save customer to database.', {
+        queueId: `customer-${created.id}`,
+      });
       return created;
     },
     updateCustomer: (customer) => {
       dispatch({ type: 'UPDATE_CUSTOMER', payload: customer });
-      runDbSync(() => persistCustomerUpdate(customer), 'Could not update customer in database.');
+      runDbSync(() => persistCustomerUpdate(customer), 'Could not update customer in database.', {
+        queueId: `customer-${customer.id}`,
+      });
     },
     deleteCustomer: (id) => {
       dispatch({ type: 'DELETE_CUSTOMER', payload: id });
-      runDbSync(() => removeCustomerDb(id), 'Could not delete customer from database.');
+      runDbSync(() => removeCustomerDb(id), 'Could not delete customer from database.', {
+        queueId: `customer-del-${id}`,
+      });
     },
     createBill: (payload) => {
       const normalizedPhone = normalizePhone(payload.customerPhone);
@@ -853,30 +987,28 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const billId = payload.id || uid('bill');
       dispatch({ type: 'CREATE_BILL', payload: { ...payload, id: billId } });
-      if (isBrowserOnline() && dbStatus?.connected) {
-        void persistBillAtomic({
-          id: billId,
-          customerId: payload.customerId,
-          customerName: payload.customerName,
-          customerPhone: normalizedPhone,
-          items: payload.items,
-          discount: payload.discount,
-          amountPaid: payload.amountPaid,
-          paymentMode: payload.paymentMode,
-          source: payload.source,
-          rawCommand: payload.rawCommand,
-          language: payload.language,
-        })
-          .then(async () => {
-            // Re-hydrate from DB so newly auto-registered customer IDs & bill numbers match exactly.
-            const remote = await fetchDbState();
-            hydrateFromDbResponse(remote);
-            setDbSyncError('');
-          })
-          .catch((err) => {
-            setDbSyncError(err instanceof Error ? err.message : 'Could not save bill to database.');
-          });
-      }
+      runDbSync(
+        () =>
+          persistBillAtomic({
+            id: billId,
+            customerId: payload.customerId,
+            customerName: payload.customerName,
+            customerPhone: normalizedPhone,
+            items: payload.items,
+            discount: payload.discount,
+            amountPaid: payload.amountPaid,
+            paymentMode: payload.paymentMode,
+            source: payload.source,
+            rawCommand: payload.rawCommand,
+            language: payload.language,
+          }),
+        'Could not save bill to database.',
+        {
+          queueId: `bill-${billId}`,
+          // Re-hydrate from DB so newly auto-registered customer IDs & bill numbers match exactly.
+          requiresRehydrate: true,
+        },
+      );
       return result;
     },
     recordLedgerEntry: (payload): RecordLedgerResult => {
@@ -908,6 +1040,7 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
             note: payload.note,
           }),
         'Could not save ledger entry to database.',
+        { queueId: `ledger-${entryId}` },
       );
 
       if (payload.entryType !== 'payment') {
@@ -972,7 +1105,9 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         preparedAt: new Date().toISOString(),
       };
       dispatch({ type: 'UPSERT_OFFER_SEND_LOG', payload: log });
-      runDbSync(() => persistOfferSendLog(log), 'Could not save offer tracking log.');
+      runDbSync(() => persistOfferSendLog(log), 'Could not save offer tracking log.', {
+        queueId: `offerlog-${log.id}`,
+      });
       return log;
     },
     markOfferWhatsAppOpened: (log, finalMessage): OfferSendLog => {
@@ -983,7 +1118,9 @@ export const ShopProvider: React.FC<{ children: React.ReactNode }> = ({ children
         openedAt: new Date().toISOString(),
       };
       dispatch({ type: 'UPSERT_OFFER_SEND_LOG', payload: updated });
-      runDbSync(() => persistOfferSendLog(updated), 'Could not update offer tracking log.');
+      runDbSync(() => persistOfferSendLog(updated), 'Could not update offer tracking log.', {
+        queueId: `offerlog-${updated.id}`,
+      });
       return updated;
     },
     importState: (newState) => {

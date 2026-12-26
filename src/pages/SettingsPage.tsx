@@ -20,7 +20,11 @@ import {
   TTS_SAMPLE_MESSAGES,
   type TeluguTtsBackendStatus,
 } from '../services/ttsService';
-import { exportShopStateJson, parseImportedState } from '../store/persistence';
+import {
+  exportShopStateJson,
+  formatUnsyncedBreakdown,
+  parseImportedState,
+} from '../store/persistence';
 import { useShop } from '../store/ShopContext';
 import type { LangCode } from '../types/domain';
 
@@ -38,6 +42,8 @@ export const SettingsPage: React.FC = () => {
     dbSyncError,
     dbNeedsMigration,
     dbLocalPendingCount,
+    dbPendingBreakdown,
+    dbLastSyncedAt,
     refreshDbState,
     migrateLocalToDb,
     voiceFeedbackEnabled,
@@ -473,11 +479,17 @@ export const SettingsPage: React.FC = () => {
 
         <p className="mt-3 text-xs text-[#394540]">
           {dbNeedsMigration && dbLocalPendingCount > 0 && dbStatus?.connected
-            ? `Found ${dbLocalPendingCount} local record(s) not yet in Supabase. Your localStorage data has been kept untouched — click "Migrate Local Data (Safe)" to insert them without overwriting or deleting existing database rows.`
+            ? `Synced with Supabase. Keeping ${dbLocalPendingCount} local-only record(s)${
+                dbPendingBreakdown ? ` (${formatUnsyncedBreakdown(dbPendingBreakdown)})` : ''
+              } alongside cloud data. Click "Migrate Local Data (Safe)" to copy them to Supabase (insert-only — never overwrites or deletes existing rows).`
             : dbNeedsMigration
               ? 'Your Supabase database is connected and empty. Migrate your existing browser records safely (insert-only — never overwrites or deletes existing rows).'
               : dbStatus?.connected
-                ? `Synced records: ${state.customers.length} customers, ${state.products.length} products, ${state.bills.length} bills, ${state.ledger.length} ledger entries.`
+                ? `Synced records: ${state.customers.length} customers, ${state.products.length} products, ${state.bills.length} bills, ${state.ledger.length} ledger entries.${
+                    dbLastSyncedAt
+                      ? ` Last synced: ${new Date(dbLastSyncedAt).toLocaleTimeString()}.`
+                      : ''
+                  }`
                 : dbStatus?.message ||
                   'Changes are saved locally in this browser until the database is reachable.'}
         </p>
@@ -485,7 +497,12 @@ export const SettingsPage: React.FC = () => {
         <div className="mt-4 flex flex-wrap gap-2.5">
           <button
             type="button"
-            onClick={() => void refreshDbState()}
+            onClick={() => {
+              setDbMsg('Syncing latest records from Supabase...');
+              void refreshDbState().then(() => {
+                setDbMsg('');
+              });
+            }}
             disabled={!isOnline || dbSyncing}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#e4e1d8] bg-[#faf9f5] px-4 py-2 text-xs font-bold text-[#18221e] hover:bg-[#f1efe8] disabled:cursor-not-allowed disabled:opacity-50"
           >
