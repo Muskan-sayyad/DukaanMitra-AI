@@ -18,7 +18,6 @@ import {
   Save,
   ShieldCheck,
   Sparkles,
-  Store,
   Users,
   Volume2,
   WifiOff,
@@ -178,9 +177,11 @@ export const LandingPage: React.FC = () => {
       <header className="sticky top-0 z-50 border-b border-[#233452]/70 bg-[#0B1220]/85 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6 lg:px-8">
           <a href="#top" className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#14B8A6] to-[#0D9488] text-[#0B1220] shadow-lg shadow-[#14B8A6]/20">
-              <Store className="h-5 w-5" />
-            </div>
+            <img
+              src="/logo.png"
+              alt="DukaanMitra AI logo"
+              className="h-9 w-9 shrink-0 rounded-xl object-cover ring-1 ring-[#14B8A6]/40 shadow-lg shadow-[#14B8A6]/15 sm:h-10 sm:w-10"
+            />
             <div className="leading-tight">
               <span className="text-base font-extrabold tracking-tight text-white">
                 DukaanMitra <span className="text-[#2DD4BF]">AI</span>
@@ -673,9 +674,11 @@ export const LandingPage: React.FC = () => {
       <footer className="border-t border-[#233452] bg-[#080E1A] py-10">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-6 px-4 sm:flex-row sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0E333B] text-[#2DD4BF] ring-1 ring-[#14B8A6]/40">
-              <Store className="h-4 w-4" />
-            </div>
+            <img
+              src="/logo.png"
+              alt="DukaanMitra AI logo"
+              className="h-9 w-9 shrink-0 rounded-xl object-cover ring-1 ring-[#14B8A6]/40"
+            />
             <div>
               <div className="text-sm font-extrabold text-white">DukaanMitra AI</div>
               <div className="text-xs text-[#94A3B8]">

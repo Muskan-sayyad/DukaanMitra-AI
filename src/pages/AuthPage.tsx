@@ -56,9 +56,11 @@ export const AuthPage: React.FC = () => {
       <div className="flex min-h-screen items-center justify-center bg-[#faf9f5] px-4 py-10">
         <div className="w-full max-w-md rounded-3xl border border-[#e4e1d8] bg-white p-7 shadow-sm">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#0f5f51] text-white">
-              <Store className="h-5 w-5" />
-            </div>
+            <img
+              src="/logo.png"
+              alt="DukaanMitra AI logo"
+              className="h-11 w-11 shrink-0 rounded-2xl object-cover ring-1 ring-[#0f5f51]/20 shadow-sm"
+            />
             <div>
               <h1 className="text-lg font-extrabold text-[#18221e]">DukaanMitra AI</h1>
               <p className="text-xs text-[#5a6761]">Authentication setup required</p>
@@ -85,9 +87,11 @@ export const AuthPage: React.FC = () => {
     <div className="flex min-h-screen items-center justify-center bg-[#faf9f5] px-4 py-10">
       <div className="w-full max-w-md rounded-3xl border border-[#e4e1d8] bg-white p-7 shadow-sm">
         <div className="flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0f5f51] text-white shadow-sm">
-            <Store className="h-6 w-6" />
-          </div>
+          <img
+            src="/logo.png"
+            alt="DukaanMitra AI logo"
+            className="h-12 w-12 shrink-0 rounded-2xl object-cover ring-1 ring-[#0f5f51]/25 shadow-sm"
+          />
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-[#0b4a3f]">
               DukaanMitra AI
